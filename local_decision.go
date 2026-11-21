@@ -168,7 +168,7 @@ func (e *localEvaluator) validateEmail(ctx context.Context, opts EmailOptions, d
 	// constants of an unexported int type that both satisfy
 	// `EmailValidity`. Comparing against the constants is the only way
 	// to discriminate.
-	if result.Validity != jsreq.Invalid {
+	if result.Validity != jsreq.EmailValidityInvalid {
 		return nil, nil
 	}
 	reason := &decidev1.Reason{Reason: &decidev1.Reason_Email{
@@ -314,7 +314,10 @@ func (e *localEvaluator) scanSensitiveInfo(ctx context.Context, text string, all
 	defer release()
 
 	start := time.Now()
-	result := inst.DetectSensitiveInfo(ctx, text, sensitiveInfoConfig(allow, deny, e.hasCustomDetect(), windowSize))
+	result, err := inst.DetectSensitiveInfo(ctx, text, sensitiveInfoConfig(allow, deny, e.hasCustomDetect(), windowSize))
+	if err != nil {
+		return sensitiveInfoOutcome{}, err
+	}
 	return sensitiveInfoOutcome{
 		Allowed:   detectedEntitiesFromWire(result.Allowed),
 		Denied:    detectedEntitiesFromWire(result.Denied),

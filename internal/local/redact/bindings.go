@@ -4,8 +4,11 @@ package redact
 
 import "context"
 import "errors"
+import "fmt"
 import "github.com/tetratelabs/wazero"
 import "github.com/tetratelabs/wazero/api"
+import "sync"
+import "unicode/utf8"
 
 import _ "embed"
 
@@ -64,17 +67,61 @@ type RedactedSensitiveInfoEntity struct {
 	End uint32
 	IdentifiedType SensitiveInfoEntity
 }
+// exportedFunctions memoizes api.Module.ExportedFunction for one module
+// instance. Like the instance, it is not safe for concurrent use.
+type exportedFunctions struct {
+	module api.Module
+	byName map[string]api.Function
+}
+
+func newExportedFunctions(module api.Module) *exportedFunctions {
+	return &exportedFunctions{module: module, byName: map[string]api.Function{}}
+}
+
+func (e *exportedFunctions) get(name string) api.Function {
+	if f, ok := e.byName[name]; ok {
+		return f
+	}
+	f := e.module.ExportedFunction(name)
+	e.byName[name] = f
+	return f
+}
+
+// exportedFunctionCache finds the memo of the module a host function was
+// called from.
+type exportedFunctionCache struct {
+	byModule sync.Map
+}
+
+func (c *exportedFunctionCache) lookup(module api.Module, name string) api.Function {
+	if e, ok := c.byModule.Load(module); ok {
+		return e.(*exportedFunctions).get(name)
+	}
+	return module.ExportedFunction(name)
+}
 
 type RedactFactory struct {
 	runtime wazero.Runtime
 	module wazero.CompiledModule
+	exports *exportedFunctionCache
 }
 
+// NewRedactFactory returns a factory for instances of the guest, whose wazero
+// runtime is configured by config; wazero.NewRuntimeConfig() is wazero's default.
+// config.WithCloseOnContextDone(true) stops a guest call when its context is done,
+// at a cost on every call into the guest, and closes the instance the call was
+// made on, which must not be used again. config.WithMemoryLimitPages bounds the
+// memory of each instance.
+// Every instance the factory creates shares the host-interface implementations
+// passed here, so they must be safe for concurrent use when instances run on
+// separate goroutines.
 func NewRedactFactory(
 	ctx context.Context,
+	config wazero.RuntimeConfig,
 	customRedact IRedactCustomRedact,
 ) (*RedactFactory, error) {
-	wazeroRuntime := wazero.NewRuntime(ctx)
+	wazeroRuntime := wazero.NewRuntimeWithConfig(ctx, config)
+	gravityExportCache := &exportedFunctionCache{}
 
 	_, err0 := wazeroRuntime.NewHostModuleBuilder("arcjet:redact/custom-redact").
 	NewFunctionBuilder().
@@ -87,6 +134,11 @@ func NewRedactFactory(
 	) {
 		base3 := arg0
 		len3 := arg1
+		pages3, _ := mod.Memory().Grow(0)
+		if uint64(base3)+uint64(len3) * 8 > uint64(pages3)*65536 {
+			// The return type doesn't contain an error so we panic if one is encountered
+			panic(fmt.Errorf("list of %d elements at %d does not fit in guest memory", len3, base3))
+		}
 		result3 := make([]string, len3)
 		for idx3 := uint32(0); idx3 < len3; idx3++ {
 			base := base3 + idx3 * 8
@@ -104,44 +156,56 @@ func NewRedactFactory(
 			if !ok2 {
 				panic(errors.New("failed to read bytes from memory"))
 			}
+			if !utf8.Valid(buf2) {
+				panic(errors.New("invalid UTF-8 in string received from the guest"))
+			}
 			str2 := string(buf2)
 			result3[idx3] = str2
 		}
 		value4 := customRedact.DetectSensitiveInfo(ctx, result3)
 		vec8 := value4
 		len8 := uint64(len(vec8))
-		result8, err8 := mod.ExportedFunction("cabi_realloc").Call(ctx, 0, 0, 4, len8 * 16)
+		if len8 > 268435455 {
+			// The return type doesn't contain an error so we panic if one is encountered
+			panic(fmt.Errorf("list of %d elements is too long for the guest, which takes at most 268435455", len8))
+		}
+		result8, err8 := gravityExportCache.lookup(mod, "cabi_realloc").Call(ctx, 0, 0, 4, len8 * 16)
 		// The return type doesn't contain an error so we panic if one is encountered
 		if err8 != nil {
 			panic(err8)
 		}
 		ptr8 := result8[0]
+		pages8, _ := mod.Memory().Grow(0)
+		if uint64(ptr8)+len8 * 16 > uint64(pages8)*65536 {
+			// The return type doesn't contain an error so we panic if one is encountered
+			panic(fmt.Errorf("cabi_realloc returned %d bytes at %d, outside guest memory", len8 * 16, ptr8))
+		}
 		for idx := uint64(0); idx < len8; idx++ {
 			e := vec8[idx]
 			base := uint32(ptr8 + uint64(idx) * uint64(16))
 			if e == nil {
-				mod.Memory().WriteByte(base+0, 0)
+				mod.Memory().WriteByte(base+0, uint8(0))
 			} else {
 				variantPayload := *e
-				mod.Memory().WriteByte(base+0, 1)
+				mod.Memory().WriteByte(base+0, uint8(1))
 				switch case6 := variantPayload.(type) {
 					case SensitiveInfoEntityEmail:
 						_ = case6
-						mod.Memory().WriteByte(base+4, 0)
+						mod.Memory().WriteByte(base+4, uint8(0))
 					case SensitiveInfoEntityPhoneNumber:
 						_ = case6
-						mod.Memory().WriteByte(base+4, 1)
+						mod.Memory().WriteByte(base+4, uint8(1))
 					case SensitiveInfoEntityIpAddress:
 						_ = case6
-						mod.Memory().WriteByte(base+4, 2)
+						mod.Memory().WriteByte(base+4, uint8(2))
 					case SensitiveInfoEntityCreditCardNumber:
 						_ = case6
-						mod.Memory().WriteByte(base+4, 3)
+						mod.Memory().WriteByte(base+4, uint8(3))
 					case SensitiveInfoEntityCustom:
 						variantPayload := case6.Value
-						mod.Memory().WriteByte(base+4, 4)
+						mod.Memory().WriteByte(base+4, uint8(4))
 						memory5 := mod.Memory()
-						realloc5 := mod.ExportedFunction("cabi_realloc")
+						realloc5 := gravityExportCache.lookup(mod, "cabi_realloc")
 						ptr5, len5, err5 := writeString(ctx, variantPayload, memory5, realloc5)
 						if err5 != nil {
 							panic(err5)
@@ -184,6 +248,9 @@ func NewRedactFactory(
 			if !ok0 {
 				panic(errors.New("failed to read bytes from memory"))
 			}
+			if !utf8.Valid(buf0) {
+				panic(errors.New("invalid UTF-8 in string received from the guest"))
+			}
 			str0 := string(buf0)
 			value1 = SensitiveInfoEntityCustom{Value: str0}
 		default:
@@ -194,15 +261,18 @@ func NewRedactFactory(
 		if !ok2 {
 			panic(errors.New("failed to read bytes from memory"))
 		}
+		if !utf8.Valid(buf2) {
+			panic(errors.New("invalid UTF-8 in string received from the guest"))
+		}
 		str2 := string(buf2)
 		value3 := customRedact.RedactSensitiveInfo(ctx, value1, str2)
 		if value3 == nil {
-			mod.Memory().WriteByte(arg5+0, 0)
+			mod.Memory().WriteByte(arg5+0, uint8(0))
 		} else {
 			variantPayload := *value3
-			mod.Memory().WriteByte(arg5+0, 1)
+			mod.Memory().WriteByte(arg5+0, uint8(1))
 			memory4 := mod.Memory()
-			realloc4 := mod.ExportedFunction("cabi_realloc")
+			realloc4 := gravityExportCache.lookup(mod, "cabi_realloc")
 			ptr4, len4, err4 := writeString(ctx, variantPayload, memory4, realloc4)
 			if err4 != nil {
 				panic(err4)
@@ -226,26 +296,40 @@ func NewRedactFactory(
 	return &RedactFactory{
 		runtime: wazeroRuntime,
 		module: module,
+		exports: gravityExportCache,
 	}, nil
 }
 
 func (f *RedactFactory) Instantiate(ctx context.Context) (*RedactInstance, error) {
-	if module, err := f.runtime.InstantiateModule(ctx, f.module, wazero.NewModuleConfig()); err != nil {
+	// An anonymous module: wazero refuses a second module of the same name
+	// in one runtime, and every instance of this factory is the same module.
+	module, err := f.runtime.InstantiateModule(ctx, f.module, wazero.NewModuleConfig().WithName(""))
+	if err != nil {
 		return nil, err
-	} else {
-		return &RedactInstance{module}, nil
 	}
+	exports := newExportedFunctions(module)
+	f.exports.byModule.Store(module, exports)
+	return &RedactInstance{module: module, exports: exports, cache: f.exports}, nil
 }
 
 func (f *RedactFactory) Close(ctx context.Context) {
 	f.runtime.Close(ctx)
 }
 
+// An instance is one guest module. It is not safe for concurrent use:
+// instantiate one per goroutine. A host implementation must not call back
+// into the instance that called it: the instance reuses one api.Function per
+// export, and wazero's Function.Call must not be called again until the
+// previous Call returns. An instance whose call was stopped by a done context
+// is closed, and must not be used again.
 type RedactInstance struct {
 	module api.Module
+	exports *exportedFunctions
+	cache *exportedFunctionCache
 }
 
 func (i *RedactInstance) Close(ctx context.Context) error {
+	i.cache.byModule.Delete(i.module)
 	if err := i.module.Close(ctx); err != nil {
 		return err
 	}
@@ -254,13 +338,18 @@ func (i *RedactInstance) Close(ctx context.Context) error {
 }
 
 // writeString will put a Go string into the Wasm memory following the Component
-// Model calling conventions, such as allocating memory with the realloc function
+// Model calling conventions, such as allocating memory with the realloc function.
+// The Component Model requires a string to be valid UTF-8, and a Go string can
+// hold any bytes, so writeString refuses one that is not.
 func writeString(
 	ctx context.Context,
 	s string,
 	memory api.Memory,
 	realloc api.Function,
 ) (uint64, uint64, error) {
+	if !utf8.ValidString(s) {
+		return 1, 0, errors.New("invalid UTF-8 in string passed to the guest")
+	}
 	if len(s) == 0 {
 		return 1, 0, nil
 	}
@@ -281,68 +370,77 @@ func (i *RedactInstance) Redact(
 	ctx context.Context,
 	content string,
 	options RedactSensitiveInfoConfig,
-) []RedactedSensitiveInfoEntity {
+) (_ []RedactedSensitiveInfoEntity, gravity_err error) {
 	arg0 := content
 	arg1 := options
 	memory0 := i.module.Memory()
-	realloc0 := i.module.ExportedFunction("cabi_realloc")
+	realloc0 := i.exports.get("cabi_realloc")
 	ptr0, len0, err0 := writeString(ctx, arg0, memory0, realloc0)
-	// The return type doesn't contain an error so we panic if one is encountered
 	if err0 != nil {
-		panic(err0)
+		var default0 []RedactedSensitiveInfoEntity
+		return default0, err0
 	}
-	entities1 := arg1.Entities
-	contextWindowSize1 := arg1.ContextWindowSize
-	skipCustomDetect1 := arg1.SkipCustomDetect
-	skipCustomRedact1 := arg1.SkipCustomRedact
+	field1_0 := arg1.Entities
+	field1_1 := arg1.ContextWindowSize
+	field1_2 := arg1.SkipCustomDetect
+	field1_3 := arg1.SkipCustomRedact
 	var variant5_0 uint32
 	var variant5_1 uint64
 	var variant5_2 uint64
-	if entities1 == nil {
+	if field1_0 == nil {
 		variant5_0 = 0
 		variant5_1 = 0
 		variant5_2 = 0
 	} else {
-		variantPayload := *entities1
+		variantPayload := *field1_0
 		vec4 := variantPayload
 		len4 := uint64(len(vec4))
-		result4, err4 := i.module.ExportedFunction("cabi_realloc").Call(ctx, 0, 0, 4, len4 * 12)
-		// The return type doesn't contain an error so we panic if one is encountered
+		if len4 > 357913941 {
+			var default4 []RedactedSensitiveInfoEntity
+			return default4, fmt.Errorf("list of %d elements is too long for the guest, which takes at most 357913941", len4)
+		}
+		result4, err4 := i.exports.get("cabi_realloc").Call(ctx, 0, 0, 4, len4 * 12)
 		if err4 != nil {
-			panic(err4)
+			var default4 []RedactedSensitiveInfoEntity
+			return default4, err4
 		}
 		ptr4 := result4[0]
+		pages4, _ := i.module.Memory().Grow(0)
+		if uint64(ptr4)+len4 * 12 > uint64(pages4)*65536 {
+			var default4 []RedactedSensitiveInfoEntity
+			return default4, fmt.Errorf("cabi_realloc returned %d bytes at %d, outside guest memory", len4 * 12, ptr4)
+		}
 		for idx := uint64(0); idx < len4; idx++ {
 			e := vec4[idx]
 			base := uint32(ptr4 + uint64(idx) * uint64(12))
 			switch case3 := e.(type) {
 				case SensitiveInfoEntityEmail:
 					_ = case3
-					i.module.Memory().WriteByte(base+0, 0)
+					i.module.Memory().WriteByte(base+0, uint8(0))
 				case SensitiveInfoEntityPhoneNumber:
 					_ = case3
-					i.module.Memory().WriteByte(base+0, 1)
+					i.module.Memory().WriteByte(base+0, uint8(1))
 				case SensitiveInfoEntityIpAddress:
 					_ = case3
-					i.module.Memory().WriteByte(base+0, 2)
+					i.module.Memory().WriteByte(base+0, uint8(2))
 				case SensitiveInfoEntityCreditCardNumber:
 					_ = case3
-					i.module.Memory().WriteByte(base+0, 3)
+					i.module.Memory().WriteByte(base+0, uint8(3))
 				case SensitiveInfoEntityCustom:
 					variantPayload := case3.Value
-					i.module.Memory().WriteByte(base+0, 4)
+					i.module.Memory().WriteByte(base+0, uint8(4))
 					memory2 := i.module.Memory()
-					realloc2 := i.module.ExportedFunction("cabi_realloc")
+					realloc2 := i.exports.get("cabi_realloc")
 					ptr2, len2, err2 := writeString(ctx, variantPayload, memory2, realloc2)
-					// The return type doesn't contain an error so we panic if one is encountered
 					if err2 != nil {
-						panic(err2)
+						var default2 []RedactedSensitiveInfoEntity
+						return default2, err2
 					}
 					i.module.Memory().WriteUint32Le(base+8, uint32(len2))
 					i.module.Memory().WriteUint32Le(base+4, uint32(ptr2))
 				default:
-					// The return type doesn't contain an error so we panic if one is encountered
-					panic(errors.New("invalid variant type provided"))
+					var default3 []RedactedSensitiveInfoEntity
+					return default3, errors.New("invalid variant type provided")
 			}
 		}
 		variant5_0 = 1
@@ -351,111 +449,121 @@ func (i *RedactInstance) Redact(
 	}
 	var variant7_0 uint32
 	var variant7_1 uint32
-	if contextWindowSize1 == nil {
+	if field1_1 == nil {
 		variant7_0 = 0
 		variant7_1 = 0
 	} else {
-		variantPayload := *contextWindowSize1
+		variantPayload := *field1_1
 		result6 := uint32(variantPayload)
 		variant7_0 = 1
 		variant7_1 = result6
 	}
 	var value8 uint32
-	if skipCustomDetect1 {
+	if field1_2 {
 		value8 = 1
 	} else {
 		value8 = 0
 	}
 	var value9 uint32
-	if skipCustomRedact1 {
+	if field1_3 {
 		value9 = 1
 	} else {
 		value9 = 0
 	}
-	raw10, err10 := i.module.ExportedFunction("redact").Call(ctx, uint64(ptr0), uint64(len0), uint64(variant5_0), uint64(variant5_1), uint64(variant5_2), uint64(variant7_0), uint64(variant7_1), uint64(value8), uint64(value9))
-	// The return type doesn't contain an error so we panic if one is encountered
+	raw10, err10 := i.exports.get("redact").Call(ctx, uint64(ptr0), uint64(len0), uint64(variant5_0), uint64(variant5_1), uint64(variant5_2), uint64(variant7_0), uint64(variant7_1), uint64(value8), uint64(value9))
 	if err10 != nil {
-		panic(err10)
+		var default10 []RedactedSensitiveInfoEntity
+		return default10, err10
 	}
 
 	// The cleanup via `cabi_post_*` cleans up the memory in the guest. By
 	// deferring this, we ensure that no memory is corrupted before the function
 	// is done accessing it.
 	defer func() {
-		if postFn := i.module.ExportedFunction("cabi_post_redact"); postFn != nil {
+		if postFn := i.exports.get("cabi_post_redact"); postFn != nil {
 			if _, err := postFn.Call(ctx, raw10...); err != nil {
-				// If we get an error during cleanup, something really bad is
-				// going on, so we panic. Also, you can't return the error from
-				// the `defer`
-				panic(errors.New("failed to cleanup"))
+				gravity_err = errors.Join(gravity_err, fmt.Errorf("failed to clean up after redact: %w", err))
 			}
 		}
 	}()
 
 	results10 := raw10[0]
 	ptr11, ok11 := i.module.Memory().ReadUint32Le(uint32(results10 + 0))
-	// The return type doesn't contain an error so we panic if one is encountered
 	if !ok11 {
-		panic(errors.New("failed to read pointer from memory"))
+		var default11 []RedactedSensitiveInfoEntity
+		return default11, errors.New("failed to read pointer from memory")
 	}
 	len12, ok12 := i.module.Memory().ReadUint32Le(uint32(results10 + 4))
-	// The return type doesn't contain an error so we panic if one is encountered
 	if !ok12 {
-		panic(errors.New("failed to read length from memory"))
+		var default12 []RedactedSensitiveInfoEntity
+		return default12, errors.New("failed to read length from memory")
 	}
 	base29 := ptr11
 	len29 := len12
+	pages29, _ := i.module.Memory().Grow(0)
+	if uint64(base29)+uint64(len29) * 36 > uint64(pages29)*65536 {
+		var default29 []RedactedSensitiveInfoEntity
+		return default29, fmt.Errorf("list of %d elements at %d does not fit in guest memory", len29, base29)
+	}
 	result29 := make([]RedactedSensitiveInfoEntity, len29)
 	for idx29 := uint32(0); idx29 < len29; idx29++ {
 		base := base29 + idx29 * 36
 		ptr13, ok13 := i.module.Memory().ReadUint32Le(uint32(base + 0))
-		// The return type doesn't contain an error so we panic if one is encountered
 		if !ok13 {
-			panic(errors.New("failed to read pointer from memory"))
+			var default13 []RedactedSensitiveInfoEntity
+			return default13, errors.New("failed to read pointer from memory")
 		}
 		len14, ok14 := i.module.Memory().ReadUint32Le(uint32(base + 4))
-		// The return type doesn't contain an error so we panic if one is encountered
 		if !ok14 {
-			panic(errors.New("failed to read length from memory"))
+			var default14 []RedactedSensitiveInfoEntity
+			return default14, errors.New("failed to read length from memory")
 		}
 		buf15, ok15 := i.module.Memory().Read(ptr13, len14)
-		// The return type doesn't contain an error so we panic if one is encountered
 		if !ok15 {
-			panic(errors.New("failed to read bytes from memory"))
+			var default15 []RedactedSensitiveInfoEntity
+			return default15, errors.New("failed to read bytes from memory")
+		}
+		if !utf8.Valid(buf15) {
+			var default15 []RedactedSensitiveInfoEntity
+			return default15, errors.New("invalid UTF-8 in string received from the guest")
 		}
 		str15 := string(buf15)
 		ptr16, ok16 := i.module.Memory().ReadUint32Le(uint32(base + 8))
-		// The return type doesn't contain an error so we panic if one is encountered
 		if !ok16 {
-			panic(errors.New("failed to read pointer from memory"))
+			var default16 []RedactedSensitiveInfoEntity
+			return default16, errors.New("failed to read pointer from memory")
 		}
 		len17, ok17 := i.module.Memory().ReadUint32Le(uint32(base + 12))
-		// The return type doesn't contain an error so we panic if one is encountered
 		if !ok17 {
-			panic(errors.New("failed to read length from memory"))
+			var default17 []RedactedSensitiveInfoEntity
+			return default17, errors.New("failed to read length from memory")
 		}
 		buf18, ok18 := i.module.Memory().Read(ptr16, len17)
-		// The return type doesn't contain an error so we panic if one is encountered
 		if !ok18 {
-			panic(errors.New("failed to read bytes from memory"))
+			var default18 []RedactedSensitiveInfoEntity
+			return default18, errors.New("failed to read bytes from memory")
+		}
+		if !utf8.Valid(buf18) {
+			var default18 []RedactedSensitiveInfoEntity
+			return default18, errors.New("invalid UTF-8 in string received from the guest")
 		}
 		str18 := string(buf18)
 		value19, ok19 := i.module.Memory().ReadUint32Le(uint32(base + 16))
-		// The return type doesn't contain an error so we panic if one is encountered
 		if !ok19 {
-			panic(errors.New("failed to read i32 from memory"))
+			var default19 []RedactedSensitiveInfoEntity
+			return default19, errors.New("failed to read i32 from memory")
 		}
 		result20 := uint32(value19)
 		value21, ok21 := i.module.Memory().ReadUint32Le(uint32(base + 20))
-		// The return type doesn't contain an error so we panic if one is encountered
 		if !ok21 {
-			panic(errors.New("failed to read i32 from memory"))
+			var default21 []RedactedSensitiveInfoEntity
+			return default21, errors.New("failed to read i32 from memory")
 		}
 		result22 := uint32(value21)
 		value23, ok23 := i.module.Memory().ReadByte(uint32(base + 24))
-		// The return type doesn't contain an error so we panic if one is encountered
 		if !ok23 {
-			panic(errors.New("failed to read byte from memory"))
+			var default23 []RedactedSensitiveInfoEntity
+			return default23, errors.New("failed to read byte from memory")
 		}
 		var value27 SensitiveInfoEntity
 		switch value23 {
@@ -469,25 +577,29 @@ func (i *RedactInstance) Redact(
 			value27 = SensitiveInfoEntityCreditCardNumber{}
 		case 4:
 			ptr24, ok24 := i.module.Memory().ReadUint32Le(uint32(base + 28))
-			// The return type doesn't contain an error so we panic if one is encountered
 			if !ok24 {
-				panic(errors.New("failed to read pointer from memory"))
+				var default24 []RedactedSensitiveInfoEntity
+				return default24, errors.New("failed to read pointer from memory")
 			}
 			len25, ok25 := i.module.Memory().ReadUint32Le(uint32(base + 32))
-			// The return type doesn't contain an error so we panic if one is encountered
 			if !ok25 {
-				panic(errors.New("failed to read length from memory"))
+				var default25 []RedactedSensitiveInfoEntity
+				return default25, errors.New("failed to read length from memory")
 			}
 			buf26, ok26 := i.module.Memory().Read(ptr24, len25)
-			// The return type doesn't contain an error so we panic if one is encountered
 			if !ok26 {
-				panic(errors.New("failed to read bytes from memory"))
+				var default26 []RedactedSensitiveInfoEntity
+				return default26, errors.New("failed to read bytes from memory")
+			}
+			if !utf8.Valid(buf26) {
+				var default26 []RedactedSensitiveInfoEntity
+				return default26, errors.New("invalid UTF-8 in string received from the guest")
 			}
 			str26 := string(buf26)
 			value27 = SensitiveInfoEntityCustom{Value: str26}
 		default:
-			// The return type doesn't contain an error so we panic if one is encountered
-			panic(errors.New("invalid sensitive-info-entity discriminant"))
+			var default0 []RedactedSensitiveInfoEntity
+			return default0, errors.New("invalid sensitive-info-entity discriminant")
 		}
 		value28 := RedactedSensitiveInfoEntity{
 			Original: str15,
@@ -498,5 +610,5 @@ func (i *RedactInstance) Redact(
 		}
 		result29[idx29] = value28
 	}
-	return result29
+	return result29, nil
 }

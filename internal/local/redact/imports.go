@@ -1,6 +1,10 @@
 package redact
 
-import "context"
+import (
+	"context"
+
+	"github.com/tetratelabs/wazero"
+)
 
 // Callbacks lets the public redact package supply custom detection and
 // replacement logic to the wasm component. Either field may be nil, in which
@@ -25,7 +29,7 @@ type Callbacks struct {
 //
 // Mirrors jsreq.NewFactory: callbacks in, a ready-to-instantiate factory out.
 func NewFactory(ctx context.Context, cb Callbacks) (*RedactFactory, error) {
-	return NewRedactFactory(ctx, customRedact{detect: cb.Detect, replace: cb.Replace})
+	return NewRedactFactory(ctx, wazero.NewRuntimeConfig(), customRedact{detect: cb.Detect, replace: cb.Replace})
 }
 
 // customRedact adapts the public Callbacks to the generated IRedactCustomRedact

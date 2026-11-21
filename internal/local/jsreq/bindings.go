@@ -4,8 +4,11 @@ package jsreq
 
 import "context"
 import "errors"
+import "fmt"
 import "github.com/tetratelabs/wazero"
 import "github.com/tetratelabs/wazero/api"
+import "sync"
+import "unicode/utf8"
 
 import _ "embed"
 
@@ -40,10 +43,36 @@ type emailValidatorOverridesValidatorResponse int
 func (emailValidatorOverridesValidatorResponse) isEmailValidatorOverridesValidatorResponse() {}
 
 const (
-	Yes emailValidatorOverridesValidatorResponse = iota
-	No emailValidatorOverridesValidatorResponse = iota
-	Unknown emailValidatorOverridesValidatorResponse = iota
+	EmailValidatorOverridesValidatorResponseYes emailValidatorOverridesValidatorResponse = iota
+	EmailValidatorOverridesValidatorResponseNo emailValidatorOverridesValidatorResponse = iota
+	EmailValidatorOverridesValidatorResponseUnknown emailValidatorOverridesValidatorResponse = iota
 )
+
+func (e emailValidatorOverridesValidatorResponse) String() string {
+	switch e {
+	case EmailValidatorOverridesValidatorResponseYes:
+		return "yes"
+	case EmailValidatorOverridesValidatorResponseNo:
+		return "no"
+	case EmailValidatorOverridesValidatorResponseUnknown:
+		return "unknown"
+	}
+	return fmt.Sprintf("email-validator-overrides-validator-response(%d)", int(e))
+}
+
+// ParseEmailValidatorOverridesValidatorResponse returns the case whose String is s, its WIT case name, and true.
+// Any other s returns (nil, false): the match is exact and case-sensitive.
+func ParseEmailValidatorOverridesValidatorResponse(s string) (EmailValidatorOverridesValidatorResponse, bool) {
+	switch s {
+	case "yes":
+		return EmailValidatorOverridesValidatorResponseYes, true
+	case "no":
+		return EmailValidatorOverridesValidatorResponseNo, true
+	case "unknown":
+		return EmailValidatorOverridesValidatorResponseUnknown, true
+	}
+	return nil, false
+}
 
 type IJsReqSensitiveInformationIdentifier interface {
 	Detect(
@@ -95,10 +124,36 @@ type verifyBotValidatorResponse int
 func (verifyBotValidatorResponse) isVerifyBotValidatorResponse() {}
 
 const (
-	Verified verifyBotValidatorResponse = iota
-	Spoofed verifyBotValidatorResponse = iota
-	Unverifiable verifyBotValidatorResponse = iota
+	VerifyBotValidatorResponseVerified verifyBotValidatorResponse = iota
+	VerifyBotValidatorResponseSpoofed verifyBotValidatorResponse = iota
+	VerifyBotValidatorResponseUnverifiable verifyBotValidatorResponse = iota
 )
+
+func (e verifyBotValidatorResponse) String() string {
+	switch e {
+	case VerifyBotValidatorResponseVerified:
+		return "verified"
+	case VerifyBotValidatorResponseSpoofed:
+		return "spoofed"
+	case VerifyBotValidatorResponseUnverifiable:
+		return "unverifiable"
+	}
+	return fmt.Sprintf("verify-bot-validator-response(%d)", int(e))
+}
+
+// ParseVerifyBotValidatorResponse returns the case whose String is s, its WIT case name, and true.
+// Any other s returns (nil, false): the match is exact and case-sensitive.
+func ParseVerifyBotValidatorResponse(s string) (VerifyBotValidatorResponse, bool) {
+	switch s {
+	case "verified":
+		return VerifyBotValidatorResponseVerified, true
+	case "spoofed":
+		return VerifyBotValidatorResponseSpoofed, true
+	case "unverifiable":
+		return VerifyBotValidatorResponseUnverifiable, true
+	}
+	return nil, false
+}
 
 type IJsReqBotIdentifier interface {
 	Detect(
@@ -125,9 +180,31 @@ type emailValidity int
 func (emailValidity) isEmailValidity() {}
 
 const (
-	Valid emailValidity = iota
-	Invalid emailValidity = iota
+	EmailValidityValid emailValidity = iota
+	EmailValidityInvalid emailValidity = iota
 )
+
+func (e emailValidity) String() string {
+	switch e {
+	case EmailValidityValid:
+		return "valid"
+	case EmailValidityInvalid:
+		return "invalid"
+	}
+	return fmt.Sprintf("email-validity(%d)", int(e))
+}
+
+// ParseEmailValidity returns the case whose String is s, its WIT case name, and true.
+// Any other s returns (nil, false): the match is exact and case-sensitive.
+func ParseEmailValidity(s string) (EmailValidity, bool) {
+	switch s {
+	case "valid":
+		return EmailValidityValid, true
+	case "invalid":
+		return EmailValidityInvalid, true
+	}
+	return nil, false
+}
 
 type EmailValidationResult struct {
 	Validity EmailValidity
@@ -217,21 +294,65 @@ type FilterResult struct {
 	MatchedExpressions []string
 	UndeterminedExpressions []string
 }
+// exportedFunctions memoizes api.Module.ExportedFunction for one module
+// instance. Like the instance, it is not safe for concurrent use.
+type exportedFunctions struct {
+	module api.Module
+	byName map[string]api.Function
+}
+
+func newExportedFunctions(module api.Module) *exportedFunctions {
+	return &exportedFunctions{module: module, byName: map[string]api.Function{}}
+}
+
+func (e *exportedFunctions) get(name string) api.Function {
+	if f, ok := e.byName[name]; ok {
+		return f
+	}
+	f := e.module.ExportedFunction(name)
+	e.byName[name] = f
+	return f
+}
+
+// exportedFunctionCache finds the memo of the module a host function was
+// called from.
+type exportedFunctionCache struct {
+	byModule sync.Map
+}
+
+func (c *exportedFunctionCache) lookup(module api.Module, name string) api.Function {
+	if e, ok := c.byModule.Load(module); ok {
+		return e.(*exportedFunctions).get(name)
+	}
+	return module.ExportedFunction(name)
+}
 
 type JsReqFactory struct {
 	runtime wazero.Runtime
 	module wazero.CompiledModule
+	exports *exportedFunctionCache
 }
 
+// NewJsReqFactory returns a factory for instances of the guest, whose wazero
+// runtime is configured by config; wazero.NewRuntimeConfig() is wazero's default.
+// config.WithCloseOnContextDone(true) stops a guest call when its context is done,
+// at a cost on every call into the guest, and closes the instance the call was
+// made on, which must not be used again. config.WithMemoryLimitPages bounds the
+// memory of each instance.
+// Every instance the factory creates shares the host-interface implementations
+// passed here, so they must be safe for concurrent use when instances run on
+// separate goroutines.
 func NewJsReqFactory(
 	ctx context.Context,
+	config wazero.RuntimeConfig,
 	emailValidatorOverrides IJsReqEmailValidatorOverrides,
 	sensitiveInformationIdentifier IJsReqSensitiveInformationIdentifier,
 	verifyBot IJsReqVerifyBot,
 	botIdentifier IJsReqBotIdentifier,
 	filterOverrides IJsReqFilterOverrides,
 ) (*JsReqFactory, error) {
-	wazeroRuntime := wazero.NewRuntime(ctx)
+	wazeroRuntime := wazero.NewRuntimeWithConfig(ctx, config)
+	gravityExportCache := &exportedFunctionCache{}
 
 	_, err3 := wazeroRuntime.NewHostModuleBuilder("arcjet:js-req/bot-identifier").
 	NewFunctionBuilder().
@@ -246,21 +367,33 @@ func NewJsReqFactory(
 		if !ok0 {
 			panic(errors.New("failed to read bytes from memory"))
 		}
+		if !utf8.Valid(buf0) {
+			panic(errors.New("invalid UTF-8 in string received from the guest"))
+		}
 		str0 := string(buf0)
 		value1 := botIdentifier.Detect(ctx, str0)
 		vec3 := value1
 		len3 := uint64(len(vec3))
-		result3, err3 := mod.ExportedFunction("cabi_realloc").Call(ctx, 0, 0, 4, len3 * 8)
+		if len3 > 536870911 {
+			// The return type doesn't contain an error so we panic if one is encountered
+			panic(fmt.Errorf("list of %d elements is too long for the guest, which takes at most 536870911", len3))
+		}
+		result3, err3 := gravityExportCache.lookup(mod, "cabi_realloc").Call(ctx, 0, 0, 4, len3 * 8)
 		// The return type doesn't contain an error so we panic if one is encountered
 		if err3 != nil {
 			panic(err3)
 		}
 		ptr3 := result3[0]
+		pages3, _ := mod.Memory().Grow(0)
+		if uint64(ptr3)+len3 * 8 > uint64(pages3)*65536 {
+			// The return type doesn't contain an error so we panic if one is encountered
+			panic(fmt.Errorf("cabi_realloc returned %d bytes at %d, outside guest memory", len3 * 8, ptr3))
+		}
 		for idx := uint64(0); idx < len3; idx++ {
 			e := vec3[idx]
 			base := uint32(ptr3 + uint64(idx) * uint64(8))
 			memory2 := mod.Memory()
-			realloc2 := mod.ExportedFunction("cabi_realloc")
+			realloc2 := gravityExportCache.lookup(mod, "cabi_realloc")
 			ptr2, len2, err2 := writeString(ctx, e, memory2, realloc2)
 			if err2 != nil {
 				panic(err2)
@@ -288,18 +421,22 @@ func NewJsReqFactory(
 		if !ok0 {
 			panic(errors.New("failed to read bytes from memory"))
 		}
+		if !utf8.Valid(buf0) {
+			panic(errors.New("invalid UTF-8 in string received from the guest"))
+		}
 		str0 := string(buf0)
 		value1 := emailValidatorOverrides.IsFreeEmail(ctx, str0)
 		var enum2 uint32
 		switch value1 {
-		case Yes:
+		case EmailValidatorOverridesValidatorResponseYes:
 			enum2 = 0
-		case No:
+		case EmailValidatorOverridesValidatorResponseNo:
 			enum2 = 1
-		case Unknown:
+		case EmailValidatorOverridesValidatorResponseUnknown:
 			enum2 = 2
 		default:
-			panic(errors.New("invalid enum type provided"))
+			// The return type doesn't contain an error so we panic if one is encountered
+			panic(fmt.Errorf("invalid email-validator-overrides-validator-response value %v", value1))
 		}
 		return enum2
 	}).
@@ -315,18 +452,22 @@ func NewJsReqFactory(
 		if !ok0 {
 			panic(errors.New("failed to read bytes from memory"))
 		}
+		if !utf8.Valid(buf0) {
+			panic(errors.New("invalid UTF-8 in string received from the guest"))
+		}
 		str0 := string(buf0)
 		value1 := emailValidatorOverrides.IsDisposableEmail(ctx, str0)
 		var enum2 uint32
 		switch value1 {
-		case Yes:
+		case EmailValidatorOverridesValidatorResponseYes:
 			enum2 = 0
-		case No:
+		case EmailValidatorOverridesValidatorResponseNo:
 			enum2 = 1
-		case Unknown:
+		case EmailValidatorOverridesValidatorResponseUnknown:
 			enum2 = 2
 		default:
-			panic(errors.New("invalid enum type provided"))
+			// The return type doesn't contain an error so we panic if one is encountered
+			panic(fmt.Errorf("invalid email-validator-overrides-validator-response value %v", value1))
 		}
 		return enum2
 	}).
@@ -342,18 +483,22 @@ func NewJsReqFactory(
 		if !ok0 {
 			panic(errors.New("failed to read bytes from memory"))
 		}
+		if !utf8.Valid(buf0) {
+			panic(errors.New("invalid UTF-8 in string received from the guest"))
+		}
 		str0 := string(buf0)
 		value1 := emailValidatorOverrides.HasMxRecords(ctx, str0)
 		var enum2 uint32
 		switch value1 {
-		case Yes:
+		case EmailValidatorOverridesValidatorResponseYes:
 			enum2 = 0
-		case No:
+		case EmailValidatorOverridesValidatorResponseNo:
 			enum2 = 1
-		case Unknown:
+		case EmailValidatorOverridesValidatorResponseUnknown:
 			enum2 = 2
 		default:
-			panic(errors.New("invalid enum type provided"))
+			// The return type doesn't contain an error so we panic if one is encountered
+			panic(fmt.Errorf("invalid email-validator-overrides-validator-response value %v", value1))
 		}
 		return enum2
 	}).
@@ -369,18 +514,22 @@ func NewJsReqFactory(
 		if !ok0 {
 			panic(errors.New("failed to read bytes from memory"))
 		}
+		if !utf8.Valid(buf0) {
+			panic(errors.New("invalid UTF-8 in string received from the guest"))
+		}
 		str0 := string(buf0)
 		value1 := emailValidatorOverrides.HasGravatar(ctx, str0)
 		var enum2 uint32
 		switch value1 {
-		case Yes:
+		case EmailValidatorOverridesValidatorResponseYes:
 			enum2 = 0
-		case No:
+		case EmailValidatorOverridesValidatorResponseNo:
 			enum2 = 1
-		case Unknown:
+		case EmailValidatorOverridesValidatorResponseUnknown:
 			enum2 = 2
 		default:
-			panic(errors.New("invalid enum type provided"))
+			// The return type doesn't contain an error so we panic if one is encountered
+			panic(fmt.Errorf("invalid email-validator-overrides-validator-response value %v", value1))
 		}
 		return enum2
 	}).
@@ -402,15 +551,18 @@ func NewJsReqFactory(
 		if !ok0 {
 			panic(errors.New("failed to read bytes from memory"))
 		}
+		if !utf8.Valid(buf0) {
+			panic(errors.New("invalid UTF-8 in string received from the guest"))
+		}
 		str0 := string(buf0)
 		value1 := filterOverrides.IpLookup(ctx, str0)
 		if value1 == nil {
-			mod.Memory().WriteByte(arg2+0, 0)
+			mod.Memory().WriteByte(arg2+0, uint8(0))
 		} else {
 			variantPayload := *value1
-			mod.Memory().WriteByte(arg2+0, 1)
+			mod.Memory().WriteByte(arg2+0, uint8(1))
 			memory2 := mod.Memory()
-			realloc2 := mod.ExportedFunction("cabi_realloc")
+			realloc2 := gravityExportCache.lookup(mod, "cabi_realloc")
 			ptr2, len2, err2 := writeString(ctx, variantPayload, memory2, realloc2)
 			if err2 != nil {
 				panic(err2)
@@ -435,6 +587,11 @@ func NewJsReqFactory(
 	) {
 		base3 := arg0
 		len3 := arg1
+		pages3, _ := mod.Memory().Grow(0)
+		if uint64(base3)+uint64(len3) * 8 > uint64(pages3)*65536 {
+			// The return type doesn't contain an error so we panic if one is encountered
+			panic(fmt.Errorf("list of %d elements at %d does not fit in guest memory", len3, base3))
+		}
 		result3 := make([]string, len3)
 		for idx3 := uint32(0); idx3 < len3; idx3++ {
 			base := base3 + idx3 * 8
@@ -452,44 +609,56 @@ func NewJsReqFactory(
 			if !ok2 {
 				panic(errors.New("failed to read bytes from memory"))
 			}
+			if !utf8.Valid(buf2) {
+				panic(errors.New("invalid UTF-8 in string received from the guest"))
+			}
 			str2 := string(buf2)
 			result3[idx3] = str2
 		}
 		value4 := sensitiveInformationIdentifier.Detect(ctx, result3)
 		vec8 := value4
 		len8 := uint64(len(vec8))
-		result8, err8 := mod.ExportedFunction("cabi_realloc").Call(ctx, 0, 0, 4, len8 * 16)
+		if len8 > 268435455 {
+			// The return type doesn't contain an error so we panic if one is encountered
+			panic(fmt.Errorf("list of %d elements is too long for the guest, which takes at most 268435455", len8))
+		}
+		result8, err8 := gravityExportCache.lookup(mod, "cabi_realloc").Call(ctx, 0, 0, 4, len8 * 16)
 		// The return type doesn't contain an error so we panic if one is encountered
 		if err8 != nil {
 			panic(err8)
 		}
 		ptr8 := result8[0]
+		pages8, _ := mod.Memory().Grow(0)
+		if uint64(ptr8)+len8 * 16 > uint64(pages8)*65536 {
+			// The return type doesn't contain an error so we panic if one is encountered
+			panic(fmt.Errorf("cabi_realloc returned %d bytes at %d, outside guest memory", len8 * 16, ptr8))
+		}
 		for idx := uint64(0); idx < len8; idx++ {
 			e := vec8[idx]
 			base := uint32(ptr8 + uint64(idx) * uint64(16))
 			if e == nil {
-				mod.Memory().WriteByte(base+0, 0)
+				mod.Memory().WriteByte(base+0, uint8(0))
 			} else {
 				variantPayload := *e
-				mod.Memory().WriteByte(base+0, 1)
+				mod.Memory().WriteByte(base+0, uint8(1))
 				switch case6 := variantPayload.(type) {
 					case SensitiveInfoEntityEmail:
 						_ = case6
-						mod.Memory().WriteByte(base+4, 0)
+						mod.Memory().WriteByte(base+4, uint8(0))
 					case SensitiveInfoEntityPhoneNumber:
 						_ = case6
-						mod.Memory().WriteByte(base+4, 1)
+						mod.Memory().WriteByte(base+4, uint8(1))
 					case SensitiveInfoEntityIpAddress:
 						_ = case6
-						mod.Memory().WriteByte(base+4, 2)
+						mod.Memory().WriteByte(base+4, uint8(2))
 					case SensitiveInfoEntityCreditCardNumber:
 						_ = case6
-						mod.Memory().WriteByte(base+4, 3)
+						mod.Memory().WriteByte(base+4, uint8(3))
 					case SensitiveInfoEntityCustom:
 						variantPayload := case6.Value
-						mod.Memory().WriteByte(base+4, 4)
+						mod.Memory().WriteByte(base+4, uint8(4))
 						memory5 := mod.Memory()
-						realloc5 := mod.ExportedFunction("cabi_realloc")
+						realloc5 := gravityExportCache.lookup(mod, "cabi_realloc")
 						ptr5, len5, err5 := writeString(ctx, variantPayload, memory5, realloc5)
 						if err5 != nil {
 							panic(err5)
@@ -524,23 +693,30 @@ func NewJsReqFactory(
 		if !ok0 {
 			panic(errors.New("failed to read bytes from memory"))
 		}
+		if !utf8.Valid(buf0) {
+			panic(errors.New("invalid UTF-8 in string received from the guest"))
+		}
 		str0 := string(buf0)
 		buf1, ok1 := mod.Memory().Read(arg2, arg3)
 		if !ok1 {
 			panic(errors.New("failed to read bytes from memory"))
 		}
+		if !utf8.Valid(buf1) {
+			panic(errors.New("invalid UTF-8 in string received from the guest"))
+		}
 		str1 := string(buf1)
 		value2 := verifyBot.Verify(ctx, str0, str1)
 		var enum3 uint32
 		switch value2 {
-		case Verified:
+		case VerifyBotValidatorResponseVerified:
 			enum3 = 0
-		case Spoofed:
+		case VerifyBotValidatorResponseSpoofed:
 			enum3 = 1
-		case Unverifiable:
+		case VerifyBotValidatorResponseUnverifiable:
 			enum3 = 2
 		default:
-			panic(errors.New("invalid enum type provided"))
+			// The return type doesn't contain an error so we panic if one is encountered
+			panic(fmt.Errorf("invalid verify-bot-validator-response value %v", value2))
 		}
 		return enum3
 	}).
@@ -559,26 +735,40 @@ func NewJsReqFactory(
 	return &JsReqFactory{
 		runtime: wazeroRuntime,
 		module: module,
+		exports: gravityExportCache,
 	}, nil
 }
 
 func (f *JsReqFactory) Instantiate(ctx context.Context) (*JsReqInstance, error) {
-	if module, err := f.runtime.InstantiateModule(ctx, f.module, wazero.NewModuleConfig()); err != nil {
+	// An anonymous module: wazero refuses a second module of the same name
+	// in one runtime, and every instance of this factory is the same module.
+	module, err := f.runtime.InstantiateModule(ctx, f.module, wazero.NewModuleConfig().WithName(""))
+	if err != nil {
 		return nil, err
-	} else {
-		return &JsReqInstance{module}, nil
 	}
+	exports := newExportedFunctions(module)
+	f.exports.byModule.Store(module, exports)
+	return &JsReqInstance{module: module, exports: exports, cache: f.exports}, nil
 }
 
 func (f *JsReqFactory) Close(ctx context.Context) {
 	f.runtime.Close(ctx)
 }
 
+// An instance is one guest module. It is not safe for concurrent use:
+// instantiate one per goroutine. A host implementation must not call back
+// into the instance that called it: the instance reuses one api.Function per
+// export, and wazero's Function.Call must not be called again until the
+// previous Call returns. An instance whose call was stopped by a done context
+// is closed, and must not be used again.
 type JsReqInstance struct {
 	module api.Module
+	exports *exportedFunctions
+	cache *exportedFunctionCache
 }
 
 func (i *JsReqInstance) Close(ctx context.Context) error {
+	i.cache.byModule.Delete(i.module)
 	if err := i.module.Close(ctx); err != nil {
 		return err
 	}
@@ -587,13 +777,18 @@ func (i *JsReqInstance) Close(ctx context.Context) error {
 }
 
 // writeString will put a Go string into the Wasm memory following the Component
-// Model calling conventions, such as allocating memory with the realloc function
+// Model calling conventions, such as allocating memory with the realloc function.
+// The Component Model requires a string to be valid UTF-8, and a Go string can
+// hold any bytes, so writeString refuses one that is not.
 func writeString(
 	ctx context.Context,
 	s string,
 	memory api.Memory,
 	realloc api.Function,
 ) (uint64, uint64, error) {
+	if !utf8.ValidString(s) {
+		return 1, 0, errors.New("invalid UTF-8 in string passed to the guest")
+	}
 	if len(s) == 0 {
 		return 1, 0, nil
 	}
@@ -614,11 +809,11 @@ func (i *JsReqInstance) DetectBot(
 	ctx context.Context,
 	request string,
 	options interface{},
-) (BotResult, error) {
+) (_ BotResult, gravity_err error) {
 	arg0 := request
 	arg1 := options
 	memory0 := i.module.Memory()
-	realloc0 := i.module.ExportedFunction("cabi_realloc")
+	realloc0 := i.exports.get("cabi_realloc")
 	ptr0, len0, err0 := writeString(ctx, arg0, memory0, realloc0)
 	if err0 != nil {
 		var default0 BotResult
@@ -630,21 +825,30 @@ func (i *JsReqInstance) DetectBot(
 	var variant9_3 uint32
 	switch variantPayload := arg1.(type) {
 		case AllowedBotConfig:
-			entities1 := variantPayload.Entities
-			skipCustomDetect1 := variantPayload.SkipCustomDetect
-			vec3 := entities1
+			field1_0 := variantPayload.Entities
+			field1_1 := variantPayload.SkipCustomDetect
+			vec3 := field1_0
 			len3 := uint64(len(vec3))
-			result3, err3 := i.module.ExportedFunction("cabi_realloc").Call(ctx, 0, 0, 4, len3 * 8)
+			if len3 > 536870911 {
+				var default3 BotResult
+				return default3, fmt.Errorf("list of %d elements is too long for the guest, which takes at most 536870911", len3)
+			}
+			result3, err3 := i.exports.get("cabi_realloc").Call(ctx, 0, 0, 4, len3 * 8)
 			if err3 != nil {
 				var default3 BotResult
 				return default3, err3
 			}
 			ptr3 := result3[0]
+			pages3, _ := i.module.Memory().Grow(0)
+			if uint64(ptr3)+len3 * 8 > uint64(pages3)*65536 {
+				var default3 BotResult
+				return default3, fmt.Errorf("cabi_realloc returned %d bytes at %d, outside guest memory", len3 * 8, ptr3)
+			}
 			for idx := uint64(0); idx < len3; idx++ {
 				e := vec3[idx]
 				base := uint32(ptr3 + uint64(idx) * uint64(8))
 				memory2 := i.module.Memory()
-				realloc2 := i.module.ExportedFunction("cabi_realloc")
+				realloc2 := i.exports.get("cabi_realloc")
 				ptr2, len2, err2 := writeString(ctx, e, memory2, realloc2)
 				if err2 != nil {
 					var default2 BotResult
@@ -654,7 +858,7 @@ func (i *JsReqInstance) DetectBot(
 				i.module.Memory().WriteUint32Le(base+0, uint32(ptr2))
 			}
 			var value4 uint32
-			if skipCustomDetect1 {
+			if field1_1 {
 				value4 = 1
 			} else {
 				value4 = 0
@@ -664,21 +868,30 @@ func (i *JsReqInstance) DetectBot(
 			variant9_2 = len3
 			variant9_3 = value4
 		case DeniedBotConfig:
-			entities5 := variantPayload.Entities
-			skipCustomDetect5 := variantPayload.SkipCustomDetect
-			vec7 := entities5
+			field5_0 := variantPayload.Entities
+			field5_1 := variantPayload.SkipCustomDetect
+			vec7 := field5_0
 			len7 := uint64(len(vec7))
-			result7, err7 := i.module.ExportedFunction("cabi_realloc").Call(ctx, 0, 0, 4, len7 * 8)
+			if len7 > 536870911 {
+				var default7 BotResult
+				return default7, fmt.Errorf("list of %d elements is too long for the guest, which takes at most 536870911", len7)
+			}
+			result7, err7 := i.exports.get("cabi_realloc").Call(ctx, 0, 0, 4, len7 * 8)
 			if err7 != nil {
 				var default7 BotResult
 				return default7, err7
 			}
 			ptr7 := result7[0]
+			pages7, _ := i.module.Memory().Grow(0)
+			if uint64(ptr7)+len7 * 8 > uint64(pages7)*65536 {
+				var default7 BotResult
+				return default7, fmt.Errorf("cabi_realloc returned %d bytes at %d, outside guest memory", len7 * 8, ptr7)
+			}
 			for idx := uint64(0); idx < len7; idx++ {
 				e := vec7[idx]
 				base := uint32(ptr7 + uint64(idx) * uint64(8))
 				memory6 := i.module.Memory()
-				realloc6 := i.module.ExportedFunction("cabi_realloc")
+				realloc6 := i.exports.get("cabi_realloc")
 				ptr6, len6, err6 := writeString(ctx, e, memory6, realloc6)
 				if err6 != nil {
 					var default6 BotResult
@@ -688,7 +901,7 @@ func (i *JsReqInstance) DetectBot(
 				i.module.Memory().WriteUint32Le(base+0, uint32(ptr6))
 			}
 			var value8 uint32
-			if skipCustomDetect5 {
+			if field5_1 {
 				value8 = 1
 			} else {
 				value8 = 0
@@ -701,7 +914,7 @@ func (i *JsReqInstance) DetectBot(
 			var default9 BotResult
 			return default9, errors.New("invalid variant type provided")
 	}
-	raw10, err10 := i.module.ExportedFunction("detect-bot").Call(ctx, uint64(ptr0), uint64(len0), uint64(variant9_0), uint64(variant9_1), uint64(variant9_2), uint64(variant9_3))
+	raw10, err10 := i.exports.get("detect-bot").Call(ctx, uint64(ptr0), uint64(len0), uint64(variant9_0), uint64(variant9_1), uint64(variant9_2), uint64(variant9_3))
 	if err10 != nil {
 		var default10 BotResult
 		return default10, err10
@@ -711,12 +924,9 @@ func (i *JsReqInstance) DetectBot(
 	// deferring this, we ensure that no memory is corrupted before the function
 	// is done accessing it.
 	defer func() {
-		if postFn := i.module.ExportedFunction("cabi_post_detect-bot"); postFn != nil {
+		if postFn := i.exports.get("cabi_post_detect-bot"); postFn != nil {
 			if _, err := postFn.Call(ctx, raw10...); err != nil {
-				// If we get an error during cleanup, something really bad is
-				// going on, so we panic. Also, you can't return the error from
-				// the `defer`
-				panic(errors.New("failed to cleanup"))
+				gravity_err = errors.Join(gravity_err, fmt.Errorf("failed to clean up after detect-bot: %w", err))
 			}
 		}
 	}()
@@ -743,6 +953,11 @@ func (i *JsReqInstance) DetectBot(
 		}
 		base17 := ptr12
 		len17 := len13
+		pages17, _ := i.module.Memory().Grow(0)
+		if uint64(base17)+uint64(len17) * 8 > uint64(pages17)*65536 {
+			var default17 BotResult
+			return default17, fmt.Errorf("list of %d elements at %d does not fit in guest memory", len17, base17)
+		}
 		result17 := make([]BotEntity, len17)
 		for idx17 := uint32(0); idx17 < len17; idx17++ {
 			base := base17 + idx17 * 8
@@ -761,6 +976,10 @@ func (i *JsReqInstance) DetectBot(
 				var default16 BotResult
 				return default16, errors.New("failed to read bytes from memory")
 			}
+			if !utf8.Valid(buf16) {
+				var default16 BotResult
+				return default16, errors.New("invalid UTF-8 in string received from the guest")
+			}
 			str16 := string(buf16)
 			result17[idx17] = str16
 		}
@@ -776,6 +995,11 @@ func (i *JsReqInstance) DetectBot(
 		}
 		base23 := ptr18
 		len23 := len19
+		pages23, _ := i.module.Memory().Grow(0)
+		if uint64(base23)+uint64(len23) * 8 > uint64(pages23)*65536 {
+			var default23 BotResult
+			return default23, fmt.Errorf("list of %d elements at %d does not fit in guest memory", len23, base23)
+		}
 		result23 := make([]BotEntity, len23)
 		for idx23 := uint32(0); idx23 < len23; idx23++ {
 			base := base23 + idx23 * 8
@@ -793,6 +1017,10 @@ func (i *JsReqInstance) DetectBot(
 			if !ok22 {
 				var default22 BotResult
 				return default22, errors.New("failed to read bytes from memory")
+			}
+			if !utf8.Valid(buf22) {
+				var default22 BotResult
+				return default22, errors.New("invalid UTF-8 in string received from the guest")
 			}
 			str22 := string(buf22)
 			result23[idx23] = str22
@@ -832,6 +1060,10 @@ func (i *JsReqInstance) DetectBot(
 			var default31 BotResult
 			return default31, errors.New("failed to read bytes from memory")
 		}
+		if !utf8.Valid(buf31) {
+			var default31 BotResult
+			return default31, errors.New("invalid UTF-8 in string received from the guest")
+		}
 		str31 := string(buf31)
 		err32 = errors.New(str31)
 	default:
@@ -846,20 +1078,20 @@ func (i *JsReqInstance) MatchFilters(
 	localFields string,
 	expressions []string,
 	allowIfMatch bool,
-) (FilterResult, error) {
+) (_ FilterResult, gravity_err error) {
 	arg0 := request
 	arg1 := localFields
 	arg2 := expressions
 	arg3 := allowIfMatch
 	memory0 := i.module.Memory()
-	realloc0 := i.module.ExportedFunction("cabi_realloc")
+	realloc0 := i.exports.get("cabi_realloc")
 	ptr0, len0, err0 := writeString(ctx, arg0, memory0, realloc0)
 	if err0 != nil {
 		var default0 FilterResult
 		return default0, err0
 	}
 	memory1 := i.module.Memory()
-	realloc1 := i.module.ExportedFunction("cabi_realloc")
+	realloc1 := i.exports.get("cabi_realloc")
 	ptr1, len1, err1 := writeString(ctx, arg1, memory1, realloc1)
 	if err1 != nil {
 		var default1 FilterResult
@@ -867,17 +1099,26 @@ func (i *JsReqInstance) MatchFilters(
 	}
 	vec3 := arg2
 	len3 := uint64(len(vec3))
-	result3, err3 := i.module.ExportedFunction("cabi_realloc").Call(ctx, 0, 0, 4, len3 * 8)
+	if len3 > 536870911 {
+		var default3 FilterResult
+		return default3, fmt.Errorf("list of %d elements is too long for the guest, which takes at most 536870911", len3)
+	}
+	result3, err3 := i.exports.get("cabi_realloc").Call(ctx, 0, 0, 4, len3 * 8)
 	if err3 != nil {
 		var default3 FilterResult
 		return default3, err3
 	}
 	ptr3 := result3[0]
+	pages3, _ := i.module.Memory().Grow(0)
+	if uint64(ptr3)+len3 * 8 > uint64(pages3)*65536 {
+		var default3 FilterResult
+		return default3, fmt.Errorf("cabi_realloc returned %d bytes at %d, outside guest memory", len3 * 8, ptr3)
+	}
 	for idx := uint64(0); idx < len3; idx++ {
 		e := vec3[idx]
 		base := uint32(ptr3 + uint64(idx) * uint64(8))
 		memory2 := i.module.Memory()
-		realloc2 := i.module.ExportedFunction("cabi_realloc")
+		realloc2 := i.exports.get("cabi_realloc")
 		ptr2, len2, err2 := writeString(ctx, e, memory2, realloc2)
 		if err2 != nil {
 			var default2 FilterResult
@@ -892,7 +1133,7 @@ func (i *JsReqInstance) MatchFilters(
 	} else {
 		value4 = 0
 	}
-	raw5, err5 := i.module.ExportedFunction("match-filters").Call(ctx, uint64(ptr0), uint64(len0), uint64(ptr1), uint64(len1), uint64(ptr3), uint64(len3), uint64(value4))
+	raw5, err5 := i.exports.get("match-filters").Call(ctx, uint64(ptr0), uint64(len0), uint64(ptr1), uint64(len1), uint64(ptr3), uint64(len3), uint64(value4))
 	if err5 != nil {
 		var default5 FilterResult
 		return default5, err5
@@ -902,12 +1143,9 @@ func (i *JsReqInstance) MatchFilters(
 	// deferring this, we ensure that no memory is corrupted before the function
 	// is done accessing it.
 	defer func() {
-		if postFn := i.module.ExportedFunction("cabi_post_match-filters"); postFn != nil {
+		if postFn := i.exports.get("cabi_post_match-filters"); postFn != nil {
 			if _, err := postFn.Call(ctx, raw5...); err != nil {
-				// If we get an error during cleanup, something really bad is
-				// going on, so we panic. Also, you can't return the error from
-				// the `defer`
-				panic(errors.New("failed to cleanup"))
+				gravity_err = errors.Join(gravity_err, fmt.Errorf("failed to clean up after match-filters: %w", err))
 			}
 		}
 	}()
@@ -940,6 +1178,11 @@ func (i *JsReqInstance) MatchFilters(
 		}
 		base14 := ptr9
 		len14 := len10
+		pages14, _ := i.module.Memory().Grow(0)
+		if uint64(base14)+uint64(len14) * 8 > uint64(pages14)*65536 {
+			var default14 FilterResult
+			return default14, fmt.Errorf("list of %d elements at %d does not fit in guest memory", len14, base14)
+		}
 		result14 := make([]string, len14)
 		for idx14 := uint32(0); idx14 < len14; idx14++ {
 			base := base14 + idx14 * 8
@@ -958,6 +1201,10 @@ func (i *JsReqInstance) MatchFilters(
 				var default13 FilterResult
 				return default13, errors.New("failed to read bytes from memory")
 			}
+			if !utf8.Valid(buf13) {
+				var default13 FilterResult
+				return default13, errors.New("invalid UTF-8 in string received from the guest")
+			}
 			str13 := string(buf13)
 			result14[idx14] = str13
 		}
@@ -973,6 +1220,11 @@ func (i *JsReqInstance) MatchFilters(
 		}
 		base20 := ptr15
 		len20 := len16
+		pages20, _ := i.module.Memory().Grow(0)
+		if uint64(base20)+uint64(len20) * 8 > uint64(pages20)*65536 {
+			var default20 FilterResult
+			return default20, fmt.Errorf("list of %d elements at %d does not fit in guest memory", len20, base20)
+		}
 		result20 := make([]string, len20)
 		for idx20 := uint32(0); idx20 < len20; idx20++ {
 			base := base20 + idx20 * 8
@@ -990,6 +1242,10 @@ func (i *JsReqInstance) MatchFilters(
 			if !ok19 {
 				var default19 FilterResult
 				return default19, errors.New("failed to read bytes from memory")
+			}
+			if !utf8.Valid(buf19) {
+				var default19 FilterResult
+				return default19, errors.New("invalid UTF-8 in string received from the guest")
 			}
 			str19 := string(buf19)
 			result20[idx20] = str19
@@ -1016,6 +1272,10 @@ func (i *JsReqInstance) MatchFilters(
 			var default24 FilterResult
 			return default24, errors.New("failed to read bytes from memory")
 		}
+		if !utf8.Valid(buf24) {
+			var default24 FilterResult
+			return default24, errors.New("invalid UTF-8 in string received from the guest")
+		}
 		str24 := string(buf24)
 		err25 = errors.New(str24)
 	default:
@@ -1028,11 +1288,11 @@ func (i *JsReqInstance) GenerateFingerprint(
 	ctx context.Context,
 	request string,
 	characteristics []string,
-) (string, error) {
+) (_ string, gravity_err error) {
 	arg0 := request
 	arg1 := characteristics
 	memory0 := i.module.Memory()
-	realloc0 := i.module.ExportedFunction("cabi_realloc")
+	realloc0 := i.exports.get("cabi_realloc")
 	ptr0, len0, err0 := writeString(ctx, arg0, memory0, realloc0)
 	if err0 != nil {
 		var default0 string
@@ -1040,17 +1300,26 @@ func (i *JsReqInstance) GenerateFingerprint(
 	}
 	vec2 := arg1
 	len2 := uint64(len(vec2))
-	result2, err2 := i.module.ExportedFunction("cabi_realloc").Call(ctx, 0, 0, 4, len2 * 8)
+	if len2 > 536870911 {
+		var default2 string
+		return default2, fmt.Errorf("list of %d elements is too long for the guest, which takes at most 536870911", len2)
+	}
+	result2, err2 := i.exports.get("cabi_realloc").Call(ctx, 0, 0, 4, len2 * 8)
 	if err2 != nil {
 		var default2 string
 		return default2, err2
 	}
 	ptr2 := result2[0]
+	pages2, _ := i.module.Memory().Grow(0)
+	if uint64(ptr2)+len2 * 8 > uint64(pages2)*65536 {
+		var default2 string
+		return default2, fmt.Errorf("cabi_realloc returned %d bytes at %d, outside guest memory", len2 * 8, ptr2)
+	}
 	for idx := uint64(0); idx < len2; idx++ {
 		e := vec2[idx]
 		base := uint32(ptr2 + uint64(idx) * uint64(8))
 		memory1 := i.module.Memory()
-		realloc1 := i.module.ExportedFunction("cabi_realloc")
+		realloc1 := i.exports.get("cabi_realloc")
 		ptr1, len1, err1 := writeString(ctx, e, memory1, realloc1)
 		if err1 != nil {
 			var default1 string
@@ -1059,7 +1328,7 @@ func (i *JsReqInstance) GenerateFingerprint(
 		i.module.Memory().WriteUint32Le(base+4, uint32(len1))
 		i.module.Memory().WriteUint32Le(base+0, uint32(ptr1))
 	}
-	raw3, err3 := i.module.ExportedFunction("generate-fingerprint").Call(ctx, uint64(ptr0), uint64(len0), uint64(ptr2), uint64(len2))
+	raw3, err3 := i.exports.get("generate-fingerprint").Call(ctx, uint64(ptr0), uint64(len0), uint64(ptr2), uint64(len2))
 	if err3 != nil {
 		var default3 string
 		return default3, err3
@@ -1069,12 +1338,9 @@ func (i *JsReqInstance) GenerateFingerprint(
 	// deferring this, we ensure that no memory is corrupted before the function
 	// is done accessing it.
 	defer func() {
-		if postFn := i.module.ExportedFunction("cabi_post_generate-fingerprint"); postFn != nil {
+		if postFn := i.exports.get("cabi_post_generate-fingerprint"); postFn != nil {
 			if _, err := postFn.Call(ctx, raw3...); err != nil {
-				// If we get an error during cleanup, something really bad is
-				// going on, so we panic. Also, you can't return the error from
-				// the `defer`
-				panic(errors.New("failed to cleanup"))
+				gravity_err = errors.Join(gravity_err, fmt.Errorf("failed to clean up after generate-fingerprint: %w", err))
 			}
 		}
 	}()
@@ -1104,6 +1370,10 @@ func (i *JsReqInstance) GenerateFingerprint(
 			var default7 string
 			return default7, errors.New("failed to read bytes from memory")
 		}
+		if !utf8.Valid(buf7) {
+			var default7 string
+			return default7, errors.New("invalid UTF-8 in string received from the guest")
+		}
 		str7 := string(buf7)
 		value11 = str7
 	case 1:
@@ -1122,6 +1392,10 @@ func (i *JsReqInstance) GenerateFingerprint(
 			var default10 string
 			return default10, errors.New("failed to read bytes from memory")
 		}
+		if !utf8.Valid(buf10) {
+			var default10 string
+			return default10, errors.New("invalid UTF-8 in string received from the guest")
+		}
 		str10 := string(buf10)
 		err11 = errors.New(str10)
 	default:
@@ -1134,27 +1408,34 @@ func (i *JsReqInstance) ValidateCharacteristics(
 	ctx context.Context,
 	request string,
 	characteristics []string,
-) error {
+) (gravity_err error) {
 	arg0 := request
 	arg1 := characteristics
 	memory0 := i.module.Memory()
-	realloc0 := i.module.ExportedFunction("cabi_realloc")
+	realloc0 := i.exports.get("cabi_realloc")
 	ptr0, len0, err0 := writeString(ctx, arg0, memory0, realloc0)
 	if err0 != nil {
 		return err0
 	}
 	vec2 := arg1
 	len2 := uint64(len(vec2))
-	result2, err2 := i.module.ExportedFunction("cabi_realloc").Call(ctx, 0, 0, 4, len2 * 8)
+	if len2 > 536870911 {
+		return fmt.Errorf("list of %d elements is too long for the guest, which takes at most 536870911", len2)
+	}
+	result2, err2 := i.exports.get("cabi_realloc").Call(ctx, 0, 0, 4, len2 * 8)
 	if err2 != nil {
 		return err2
 	}
 	ptr2 := result2[0]
+	pages2, _ := i.module.Memory().Grow(0)
+	if uint64(ptr2)+len2 * 8 > uint64(pages2)*65536 {
+		return fmt.Errorf("cabi_realloc returned %d bytes at %d, outside guest memory", len2 * 8, ptr2)
+	}
 	for idx := uint64(0); idx < len2; idx++ {
 		e := vec2[idx]
 		base := uint32(ptr2 + uint64(idx) * uint64(8))
 		memory1 := i.module.Memory()
-		realloc1 := i.module.ExportedFunction("cabi_realloc")
+		realloc1 := i.exports.get("cabi_realloc")
 		ptr1, len1, err1 := writeString(ctx, e, memory1, realloc1)
 		if err1 != nil {
 			return err1
@@ -1162,7 +1443,7 @@ func (i *JsReqInstance) ValidateCharacteristics(
 		i.module.Memory().WriteUint32Le(base+4, uint32(len1))
 		i.module.Memory().WriteUint32Le(base+0, uint32(ptr1))
 	}
-	raw3, err3 := i.module.ExportedFunction("validate-characteristics").Call(ctx, uint64(ptr0), uint64(len0), uint64(ptr2), uint64(len2))
+	raw3, err3 := i.exports.get("validate-characteristics").Call(ctx, uint64(ptr0), uint64(len0), uint64(ptr2), uint64(len2))
 	if err3 != nil {
 		return err3
 	}
@@ -1171,12 +1452,9 @@ func (i *JsReqInstance) ValidateCharacteristics(
 	// deferring this, we ensure that no memory is corrupted before the function
 	// is done accessing it.
 	defer func() {
-		if postFn := i.module.ExportedFunction("cabi_post_validate-characteristics"); postFn != nil {
+		if postFn := i.exports.get("cabi_post_validate-characteristics"); postFn != nil {
 			if _, err := postFn.Call(ctx, raw3...); err != nil {
-				// If we get an error during cleanup, something really bad is
-				// going on, so we panic. Also, you can't return the error from
-				// the `defer`
-				panic(errors.New("failed to cleanup"))
+				gravity_err = errors.Join(gravity_err, fmt.Errorf("failed to clean up after validate-characteristics: %w", err))
 			}
 		}
 	}()
@@ -1201,6 +1479,9 @@ func (i *JsReqInstance) ValidateCharacteristics(
 		if !ok7 {
 			return errors.New("failed to read bytes from memory")
 		}
+		if !utf8.Valid(buf7) {
+			return errors.New("invalid UTF-8 in string received from the guest")
+		}
 		str7 := string(buf7)
 		err8 = errors.New(str7)
 	default:
@@ -1213,11 +1494,11 @@ func (i *JsReqInstance) IsValidEmail(
 	ctx context.Context,
 	candidate string,
 	options interface{},
-) (EmailValidationResult, error) {
+) (_ EmailValidationResult, gravity_err error) {
 	arg0 := candidate
 	arg1 := options
 	memory0 := i.module.Memory()
-	realloc0 := i.module.ExportedFunction("cabi_realloc")
+	realloc0 := i.exports.get("cabi_realloc")
 	ptr0, len0, err0 := writeString(ctx, arg0, memory0, realloc0)
 	if err0 != nil {
 		var default0 EmailValidationResult
@@ -1230,34 +1511,43 @@ func (i *JsReqInstance) IsValidEmail(
 	var variant11_4 uint64
 	switch variantPayload := arg1.(type) {
 		case AllowEmailValidationConfig:
-			requireTopLevelDomain1 := variantPayload.RequireTopLevelDomain
-			allowDomainLiteral1 := variantPayload.AllowDomainLiteral
-			allow1 := variantPayload.Allow
+			field1_0 := variantPayload.RequireTopLevelDomain
+			field1_1 := variantPayload.AllowDomainLiteral
+			field1_2 := variantPayload.Allow
 			var value2 uint32
-			if requireTopLevelDomain1 {
+			if field1_0 {
 				value2 = 1
 			} else {
 				value2 = 0
 			}
 			var value3 uint32
-			if allowDomainLiteral1 {
+			if field1_1 {
 				value3 = 1
 			} else {
 				value3 = 0
 			}
-			vec5 := allow1
+			vec5 := field1_2
 			len5 := uint64(len(vec5))
-			result5, err5 := i.module.ExportedFunction("cabi_realloc").Call(ctx, 0, 0, 4, len5 * 8)
+			if len5 > 536870911 {
+				var default5 EmailValidationResult
+				return default5, fmt.Errorf("list of %d elements is too long for the guest, which takes at most 536870911", len5)
+			}
+			result5, err5 := i.exports.get("cabi_realloc").Call(ctx, 0, 0, 4, len5 * 8)
 			if err5 != nil {
 				var default5 EmailValidationResult
 				return default5, err5
 			}
 			ptr5 := result5[0]
+			pages5, _ := i.module.Memory().Grow(0)
+			if uint64(ptr5)+len5 * 8 > uint64(pages5)*65536 {
+				var default5 EmailValidationResult
+				return default5, fmt.Errorf("cabi_realloc returned %d bytes at %d, outside guest memory", len5 * 8, ptr5)
+			}
 			for idx := uint64(0); idx < len5; idx++ {
 				e := vec5[idx]
 				base := uint32(ptr5 + uint64(idx) * uint64(8))
 				memory4 := i.module.Memory()
-				realloc4 := i.module.ExportedFunction("cabi_realloc")
+				realloc4 := i.exports.get("cabi_realloc")
 				ptr4, len4, err4 := writeString(ctx, e, memory4, realloc4)
 				if err4 != nil {
 					var default4 EmailValidationResult
@@ -1272,34 +1562,43 @@ func (i *JsReqInstance) IsValidEmail(
 			variant11_3 = ptr5
 			variant11_4 = len5
 		case DenyEmailValidationConfig:
-			requireTopLevelDomain6 := variantPayload.RequireTopLevelDomain
-			allowDomainLiteral6 := variantPayload.AllowDomainLiteral
-			deny6 := variantPayload.Deny
+			field6_0 := variantPayload.RequireTopLevelDomain
+			field6_1 := variantPayload.AllowDomainLiteral
+			field6_2 := variantPayload.Deny
 			var value7 uint32
-			if requireTopLevelDomain6 {
+			if field6_0 {
 				value7 = 1
 			} else {
 				value7 = 0
 			}
 			var value8 uint32
-			if allowDomainLiteral6 {
+			if field6_1 {
 				value8 = 1
 			} else {
 				value8 = 0
 			}
-			vec10 := deny6
+			vec10 := field6_2
 			len10 := uint64(len(vec10))
-			result10, err10 := i.module.ExportedFunction("cabi_realloc").Call(ctx, 0, 0, 4, len10 * 8)
+			if len10 > 536870911 {
+				var default10 EmailValidationResult
+				return default10, fmt.Errorf("list of %d elements is too long for the guest, which takes at most 536870911", len10)
+			}
+			result10, err10 := i.exports.get("cabi_realloc").Call(ctx, 0, 0, 4, len10 * 8)
 			if err10 != nil {
 				var default10 EmailValidationResult
 				return default10, err10
 			}
 			ptr10 := result10[0]
+			pages10, _ := i.module.Memory().Grow(0)
+			if uint64(ptr10)+len10 * 8 > uint64(pages10)*65536 {
+				var default10 EmailValidationResult
+				return default10, fmt.Errorf("cabi_realloc returned %d bytes at %d, outside guest memory", len10 * 8, ptr10)
+			}
 			for idx := uint64(0); idx < len10; idx++ {
 				e := vec10[idx]
 				base := uint32(ptr10 + uint64(idx) * uint64(8))
 				memory9 := i.module.Memory()
-				realloc9 := i.module.ExportedFunction("cabi_realloc")
+				realloc9 := i.exports.get("cabi_realloc")
 				ptr9, len9, err9 := writeString(ctx, e, memory9, realloc9)
 				if err9 != nil {
 					var default9 EmailValidationResult
@@ -1317,7 +1616,7 @@ func (i *JsReqInstance) IsValidEmail(
 			var default11 EmailValidationResult
 			return default11, errors.New("invalid variant type provided")
 	}
-	raw12, err12 := i.module.ExportedFunction("is-valid-email").Call(ctx, uint64(ptr0), uint64(len0), uint64(variant11_0), uint64(variant11_1), uint64(variant11_2), uint64(variant11_3), uint64(variant11_4))
+	raw12, err12 := i.exports.get("is-valid-email").Call(ctx, uint64(ptr0), uint64(len0), uint64(variant11_0), uint64(variant11_1), uint64(variant11_2), uint64(variant11_3), uint64(variant11_4))
 	if err12 != nil {
 		var default12 EmailValidationResult
 		return default12, err12
@@ -1327,12 +1626,9 @@ func (i *JsReqInstance) IsValidEmail(
 	// deferring this, we ensure that no memory is corrupted before the function
 	// is done accessing it.
 	defer func() {
-		if postFn := i.module.ExportedFunction("cabi_post_is-valid-email"); postFn != nil {
+		if postFn := i.exports.get("cabi_post_is-valid-email"); postFn != nil {
 			if _, err := postFn.Call(ctx, raw12...); err != nil {
-				// If we get an error during cleanup, something really bad is
-				// going on, so we panic. Also, you can't return the error from
-				// the `defer`
-				panic(errors.New("failed to cleanup"))
+				gravity_err = errors.Join(gravity_err, fmt.Errorf("failed to clean up after is-valid-email: %w", err))
 			}
 		}
 	}()
@@ -1355,9 +1651,9 @@ func (i *JsReqInstance) IsValidEmail(
 		var enum15 EmailValidity
 		switch value14 {
 		case 0:
-			enum15 = Valid
+			enum15 = EmailValidityValid
 		case 1:
-			enum15 = Invalid
+			enum15 = EmailValidityInvalid
 		default:
 			var default0 EmailValidationResult
 			return default0, errors.New("invalid email-validity discriminant")
@@ -1374,6 +1670,11 @@ func (i *JsReqInstance) IsValidEmail(
 		}
 		base21 := ptr16
 		len21 := len17
+		pages21, _ := i.module.Memory().Grow(0)
+		if uint64(base21)+uint64(len21) * 8 > uint64(pages21)*65536 {
+			var default21 EmailValidationResult
+			return default21, fmt.Errorf("list of %d elements at %d does not fit in guest memory", len21, base21)
+		}
 		result21 := make([]string, len21)
 		for idx21 := uint32(0); idx21 < len21; idx21++ {
 			base := base21 + idx21 * 8
@@ -1391,6 +1692,10 @@ func (i *JsReqInstance) IsValidEmail(
 			if !ok20 {
 				var default20 EmailValidationResult
 				return default20, errors.New("failed to read bytes from memory")
+			}
+			if !utf8.Valid(buf20) {
+				var default20 EmailValidationResult
+				return default20, errors.New("invalid UTF-8 in string received from the guest")
 			}
 			str20 := string(buf20)
 			result21[idx21] = str20
@@ -1416,6 +1721,10 @@ func (i *JsReqInstance) IsValidEmail(
 			var default25 EmailValidationResult
 			return default25, errors.New("failed to read bytes from memory")
 		}
+		if !utf8.Valid(buf25) {
+			var default25 EmailValidationResult
+			return default25, errors.New("invalid UTF-8 in string received from the guest")
+		}
 		str25 := string(buf25)
 		err26 = errors.New(str25)
 	default:
@@ -1428,64 +1737,73 @@ func (i *JsReqInstance) DetectSensitiveInfo(
 	ctx context.Context,
 	content string,
 	options SensitiveInfoConfig,
-) SensitiveInfoResult {
+) (_ SensitiveInfoResult, gravity_err error) {
 	arg0 := content
 	arg1 := options
 	memory0 := i.module.Memory()
-	realloc0 := i.module.ExportedFunction("cabi_realloc")
+	realloc0 := i.exports.get("cabi_realloc")
 	ptr0, len0, err0 := writeString(ctx, arg0, memory0, realloc0)
-	// The return type doesn't contain an error so we panic if one is encountered
 	if err0 != nil {
-		panic(err0)
+		var default0 SensitiveInfoResult
+		return default0, err0
 	}
-	entities1 := arg1.Entities
-	contextWindowSize1 := arg1.ContextWindowSize
-	skipCustomDetect1 := arg1.SkipCustomDetect
+	field1_0 := arg1.Entities
+	field1_1 := arg1.ContextWindowSize
+	field1_2 := arg1.SkipCustomDetect
 	var variant8_0 uint32
 	var variant8_1 uint64
 	var variant8_2 uint64
-	switch case8 := entities1.(type) {
+	switch case8 := field1_0.(type) {
 		case SensitiveInfoEntitiesAllow:
 			variantPayload := case8.Value
 			vec4 := variantPayload
 			len4 := uint64(len(vec4))
-			result4, err4 := i.module.ExportedFunction("cabi_realloc").Call(ctx, 0, 0, 4, len4 * 12)
-			// The return type doesn't contain an error so we panic if one is encountered
+			if len4 > 357913941 {
+				var default4 SensitiveInfoResult
+				return default4, fmt.Errorf("list of %d elements is too long for the guest, which takes at most 357913941", len4)
+			}
+			result4, err4 := i.exports.get("cabi_realloc").Call(ctx, 0, 0, 4, len4 * 12)
 			if err4 != nil {
-				panic(err4)
+				var default4 SensitiveInfoResult
+				return default4, err4
 			}
 			ptr4 := result4[0]
+			pages4, _ := i.module.Memory().Grow(0)
+			if uint64(ptr4)+len4 * 12 > uint64(pages4)*65536 {
+				var default4 SensitiveInfoResult
+				return default4, fmt.Errorf("cabi_realloc returned %d bytes at %d, outside guest memory", len4 * 12, ptr4)
+			}
 			for idx := uint64(0); idx < len4; idx++ {
 				e := vec4[idx]
 				base := uint32(ptr4 + uint64(idx) * uint64(12))
 				switch case3 := e.(type) {
 					case SensitiveInfoEntityEmail:
 						_ = case3
-						i.module.Memory().WriteByte(base+0, 0)
+						i.module.Memory().WriteByte(base+0, uint8(0))
 					case SensitiveInfoEntityPhoneNumber:
 						_ = case3
-						i.module.Memory().WriteByte(base+0, 1)
+						i.module.Memory().WriteByte(base+0, uint8(1))
 					case SensitiveInfoEntityIpAddress:
 						_ = case3
-						i.module.Memory().WriteByte(base+0, 2)
+						i.module.Memory().WriteByte(base+0, uint8(2))
 					case SensitiveInfoEntityCreditCardNumber:
 						_ = case3
-						i.module.Memory().WriteByte(base+0, 3)
+						i.module.Memory().WriteByte(base+0, uint8(3))
 					case SensitiveInfoEntityCustom:
 						variantPayload := case3.Value
-						i.module.Memory().WriteByte(base+0, 4)
+						i.module.Memory().WriteByte(base+0, uint8(4))
 						memory2 := i.module.Memory()
-						realloc2 := i.module.ExportedFunction("cabi_realloc")
+						realloc2 := i.exports.get("cabi_realloc")
 						ptr2, len2, err2 := writeString(ctx, variantPayload, memory2, realloc2)
-						// The return type doesn't contain an error so we panic if one is encountered
 						if err2 != nil {
-							panic(err2)
+							var default2 SensitiveInfoResult
+							return default2, err2
 						}
 						i.module.Memory().WriteUint32Le(base+8, uint32(len2))
 						i.module.Memory().WriteUint32Le(base+4, uint32(ptr2))
 					default:
-						// The return type doesn't contain an error so we panic if one is encountered
-						panic(errors.New("invalid variant type provided"))
+						var default3 SensitiveInfoResult
+						return default3, errors.New("invalid variant type provided")
 				}
 			}
 			variant8_0 = 0
@@ -1495,121 +1813,132 @@ func (i *JsReqInstance) DetectSensitiveInfo(
 			variantPayload := case8.Value
 			vec7 := variantPayload
 			len7 := uint64(len(vec7))
-			result7, err7 := i.module.ExportedFunction("cabi_realloc").Call(ctx, 0, 0, 4, len7 * 12)
-			// The return type doesn't contain an error so we panic if one is encountered
+			if len7 > 357913941 {
+				var default7 SensitiveInfoResult
+				return default7, fmt.Errorf("list of %d elements is too long for the guest, which takes at most 357913941", len7)
+			}
+			result7, err7 := i.exports.get("cabi_realloc").Call(ctx, 0, 0, 4, len7 * 12)
 			if err7 != nil {
-				panic(err7)
+				var default7 SensitiveInfoResult
+				return default7, err7
 			}
 			ptr7 := result7[0]
+			pages7, _ := i.module.Memory().Grow(0)
+			if uint64(ptr7)+len7 * 12 > uint64(pages7)*65536 {
+				var default7 SensitiveInfoResult
+				return default7, fmt.Errorf("cabi_realloc returned %d bytes at %d, outside guest memory", len7 * 12, ptr7)
+			}
 			for idx := uint64(0); idx < len7; idx++ {
 				e := vec7[idx]
 				base := uint32(ptr7 + uint64(idx) * uint64(12))
 				switch case6 := e.(type) {
 					case SensitiveInfoEntityEmail:
 						_ = case6
-						i.module.Memory().WriteByte(base+0, 0)
+						i.module.Memory().WriteByte(base+0, uint8(0))
 					case SensitiveInfoEntityPhoneNumber:
 						_ = case6
-						i.module.Memory().WriteByte(base+0, 1)
+						i.module.Memory().WriteByte(base+0, uint8(1))
 					case SensitiveInfoEntityIpAddress:
 						_ = case6
-						i.module.Memory().WriteByte(base+0, 2)
+						i.module.Memory().WriteByte(base+0, uint8(2))
 					case SensitiveInfoEntityCreditCardNumber:
 						_ = case6
-						i.module.Memory().WriteByte(base+0, 3)
+						i.module.Memory().WriteByte(base+0, uint8(3))
 					case SensitiveInfoEntityCustom:
 						variantPayload := case6.Value
-						i.module.Memory().WriteByte(base+0, 4)
+						i.module.Memory().WriteByte(base+0, uint8(4))
 						memory5 := i.module.Memory()
-						realloc5 := i.module.ExportedFunction("cabi_realloc")
+						realloc5 := i.exports.get("cabi_realloc")
 						ptr5, len5, err5 := writeString(ctx, variantPayload, memory5, realloc5)
-						// The return type doesn't contain an error so we panic if one is encountered
 						if err5 != nil {
-							panic(err5)
+							var default5 SensitiveInfoResult
+							return default5, err5
 						}
 						i.module.Memory().WriteUint32Le(base+8, uint32(len5))
 						i.module.Memory().WriteUint32Le(base+4, uint32(ptr5))
 					default:
-						// The return type doesn't contain an error so we panic if one is encountered
-						panic(errors.New("invalid variant type provided"))
+						var default6 SensitiveInfoResult
+						return default6, errors.New("invalid variant type provided")
 				}
 			}
 			variant8_0 = 1
 			variant8_1 = ptr7
 			variant8_2 = len7
 		default:
-			// The return type doesn't contain an error so we panic if one is encountered
-			panic(errors.New("invalid variant type provided"))
+			var default8 SensitiveInfoResult
+			return default8, errors.New("invalid variant type provided")
 	}
 	var variant10_0 uint32
 	var variant10_1 uint32
-	if contextWindowSize1 == nil {
+	if field1_1 == nil {
 		variant10_0 = 0
 		variant10_1 = 0
 	} else {
-		variantPayload := *contextWindowSize1
+		variantPayload := *field1_1
 		result9 := uint32(variantPayload)
 		variant10_0 = 1
 		variant10_1 = result9
 	}
 	var value11 uint32
-	if skipCustomDetect1 {
+	if field1_2 {
 		value11 = 1
 	} else {
 		value11 = 0
 	}
-	raw12, err12 := i.module.ExportedFunction("detect-sensitive-info").Call(ctx, uint64(ptr0), uint64(len0), uint64(variant8_0), uint64(variant8_1), uint64(variant8_2), uint64(variant10_0), uint64(variant10_1), uint64(value11))
-	// The return type doesn't contain an error so we panic if one is encountered
+	raw12, err12 := i.exports.get("detect-sensitive-info").Call(ctx, uint64(ptr0), uint64(len0), uint64(variant8_0), uint64(variant8_1), uint64(variant8_2), uint64(variant10_0), uint64(variant10_1), uint64(value11))
 	if err12 != nil {
-		panic(err12)
+		var default12 SensitiveInfoResult
+		return default12, err12
 	}
 
 	// The cleanup via `cabi_post_*` cleans up the memory in the guest. By
 	// deferring this, we ensure that no memory is corrupted before the function
 	// is done accessing it.
 	defer func() {
-		if postFn := i.module.ExportedFunction("cabi_post_detect-sensitive-info"); postFn != nil {
+		if postFn := i.exports.get("cabi_post_detect-sensitive-info"); postFn != nil {
 			if _, err := postFn.Call(ctx, raw12...); err != nil {
-				// If we get an error during cleanup, something really bad is
-				// going on, so we panic. Also, you can't return the error from
-				// the `defer`
-				panic(errors.New("failed to cleanup"))
+				gravity_err = errors.Join(gravity_err, fmt.Errorf("failed to clean up after detect-sensitive-info: %w", err))
 			}
 		}
 	}()
 
 	results12 := raw12[0]
 	ptr13, ok13 := i.module.Memory().ReadUint32Le(uint32(results12 + 0))
-	// The return type doesn't contain an error so we panic if one is encountered
 	if !ok13 {
-		panic(errors.New("failed to read pointer from memory"))
+		var default13 SensitiveInfoResult
+		return default13, errors.New("failed to read pointer from memory")
 	}
 	len14, ok14 := i.module.Memory().ReadUint32Le(uint32(results12 + 4))
-	// The return type doesn't contain an error so we panic if one is encountered
 	if !ok14 {
-		panic(errors.New("failed to read length from memory"))
+		var default14 SensitiveInfoResult
+		return default14, errors.New("failed to read length from memory")
 	}
 	base25 := ptr13
 	len25 := len14
+	pages25, _ := i.module.Memory().Grow(0)
+	if uint64(base25)+uint64(len25) * 20 > uint64(pages25)*65536 {
+		var default25 SensitiveInfoResult
+		return default25, fmt.Errorf("list of %d elements at %d does not fit in guest memory", len25, base25)
+	}
 	result25 := make([]DetectedSensitiveInfoEntity, len25)
 	for idx25 := uint32(0); idx25 < len25; idx25++ {
 		base := base25 + idx25 * 20
 		value15, ok15 := i.module.Memory().ReadUint32Le(uint32(base + 0))
-		// The return type doesn't contain an error so we panic if one is encountered
 		if !ok15 {
-			panic(errors.New("failed to read i32 from memory"))
+			var default15 SensitiveInfoResult
+			return default15, errors.New("failed to read i32 from memory")
 		}
 		result16 := uint32(value15)
 		value17, ok17 := i.module.Memory().ReadUint32Le(uint32(base + 4))
-		// The return type doesn't contain an error so we panic if one is encountered
 		if !ok17 {
-			panic(errors.New("failed to read i32 from memory"))
+			var default17 SensitiveInfoResult
+			return default17, errors.New("failed to read i32 from memory")
 		}
 		result18 := uint32(value17)
 		value19, ok19 := i.module.Memory().ReadByte(uint32(base + 8))
-		// The return type doesn't contain an error so we panic if one is encountered
 		if !ok19 {
-			panic(errors.New("failed to read byte from memory"))
+			var default19 SensitiveInfoResult
+			return default19, errors.New("failed to read byte from memory")
 		}
 		var value23 SensitiveInfoEntity
 		switch value19 {
@@ -1623,25 +1952,29 @@ func (i *JsReqInstance) DetectSensitiveInfo(
 			value23 = SensitiveInfoEntityCreditCardNumber{}
 		case 4:
 			ptr20, ok20 := i.module.Memory().ReadUint32Le(uint32(base + 12))
-			// The return type doesn't contain an error so we panic if one is encountered
 			if !ok20 {
-				panic(errors.New("failed to read pointer from memory"))
+				var default20 SensitiveInfoResult
+				return default20, errors.New("failed to read pointer from memory")
 			}
 			len21, ok21 := i.module.Memory().ReadUint32Le(uint32(base + 16))
-			// The return type doesn't contain an error so we panic if one is encountered
 			if !ok21 {
-				panic(errors.New("failed to read length from memory"))
+				var default21 SensitiveInfoResult
+				return default21, errors.New("failed to read length from memory")
 			}
 			buf22, ok22 := i.module.Memory().Read(ptr20, len21)
-			// The return type doesn't contain an error so we panic if one is encountered
 			if !ok22 {
-				panic(errors.New("failed to read bytes from memory"))
+				var default22 SensitiveInfoResult
+				return default22, errors.New("failed to read bytes from memory")
+			}
+			if !utf8.Valid(buf22) {
+				var default22 SensitiveInfoResult
+				return default22, errors.New("invalid UTF-8 in string received from the guest")
 			}
 			str22 := string(buf22)
 			value23 = SensitiveInfoEntityCustom{Value: str22}
 		default:
-			// The return type doesn't contain an error so we panic if one is encountered
-			panic(errors.New("invalid sensitive-info-entity discriminant"))
+			var default0 SensitiveInfoResult
+			return default0, errors.New("invalid sensitive-info-entity discriminant")
 		}
 		value24 := DetectedSensitiveInfoEntity{
 			Start: result16,
@@ -1651,36 +1984,41 @@ func (i *JsReqInstance) DetectSensitiveInfo(
 		result25[idx25] = value24
 	}
 	ptr26, ok26 := i.module.Memory().ReadUint32Le(uint32(results12 + 8))
-	// The return type doesn't contain an error so we panic if one is encountered
 	if !ok26 {
-		panic(errors.New("failed to read pointer from memory"))
+		var default26 SensitiveInfoResult
+		return default26, errors.New("failed to read pointer from memory")
 	}
 	len27, ok27 := i.module.Memory().ReadUint32Le(uint32(results12 + 12))
-	// The return type doesn't contain an error so we panic if one is encountered
 	if !ok27 {
-		panic(errors.New("failed to read length from memory"))
+		var default27 SensitiveInfoResult
+		return default27, errors.New("failed to read length from memory")
 	}
 	base38 := ptr26
 	len38 := len27
+	pages38, _ := i.module.Memory().Grow(0)
+	if uint64(base38)+uint64(len38) * 20 > uint64(pages38)*65536 {
+		var default38 SensitiveInfoResult
+		return default38, fmt.Errorf("list of %d elements at %d does not fit in guest memory", len38, base38)
+	}
 	result38 := make([]DetectedSensitiveInfoEntity, len38)
 	for idx38 := uint32(0); idx38 < len38; idx38++ {
 		base := base38 + idx38 * 20
 		value28, ok28 := i.module.Memory().ReadUint32Le(uint32(base + 0))
-		// The return type doesn't contain an error so we panic if one is encountered
 		if !ok28 {
-			panic(errors.New("failed to read i32 from memory"))
+			var default28 SensitiveInfoResult
+			return default28, errors.New("failed to read i32 from memory")
 		}
 		result29 := uint32(value28)
 		value30, ok30 := i.module.Memory().ReadUint32Le(uint32(base + 4))
-		// The return type doesn't contain an error so we panic if one is encountered
 		if !ok30 {
-			panic(errors.New("failed to read i32 from memory"))
+			var default30 SensitiveInfoResult
+			return default30, errors.New("failed to read i32 from memory")
 		}
 		result31 := uint32(value30)
 		value32, ok32 := i.module.Memory().ReadByte(uint32(base + 8))
-		// The return type doesn't contain an error so we panic if one is encountered
 		if !ok32 {
-			panic(errors.New("failed to read byte from memory"))
+			var default32 SensitiveInfoResult
+			return default32, errors.New("failed to read byte from memory")
 		}
 		var value36 SensitiveInfoEntity
 		switch value32 {
@@ -1694,25 +2032,29 @@ func (i *JsReqInstance) DetectSensitiveInfo(
 			value36 = SensitiveInfoEntityCreditCardNumber{}
 		case 4:
 			ptr33, ok33 := i.module.Memory().ReadUint32Le(uint32(base + 12))
-			// The return type doesn't contain an error so we panic if one is encountered
 			if !ok33 {
-				panic(errors.New("failed to read pointer from memory"))
+				var default33 SensitiveInfoResult
+				return default33, errors.New("failed to read pointer from memory")
 			}
 			len34, ok34 := i.module.Memory().ReadUint32Le(uint32(base + 16))
-			// The return type doesn't contain an error so we panic if one is encountered
 			if !ok34 {
-				panic(errors.New("failed to read length from memory"))
+				var default34 SensitiveInfoResult
+				return default34, errors.New("failed to read length from memory")
 			}
 			buf35, ok35 := i.module.Memory().Read(ptr33, len34)
-			// The return type doesn't contain an error so we panic if one is encountered
 			if !ok35 {
-				panic(errors.New("failed to read bytes from memory"))
+				var default35 SensitiveInfoResult
+				return default35, errors.New("failed to read bytes from memory")
+			}
+			if !utf8.Valid(buf35) {
+				var default35 SensitiveInfoResult
+				return default35, errors.New("invalid UTF-8 in string received from the guest")
 			}
 			str35 := string(buf35)
 			value36 = SensitiveInfoEntityCustom{Value: str35}
 		default:
-			// The return type doesn't contain an error so we panic if one is encountered
-			panic(errors.New("invalid sensitive-info-entity discriminant"))
+			var default0 SensitiveInfoResult
+			return default0, errors.New("invalid sensitive-info-entity discriminant")
 		}
 		value37 := DetectedSensitiveInfoEntity{
 			Start: result29,
@@ -1725,5 +2067,5 @@ func (i *JsReqInstance) DetectSensitiveInfo(
 		Allowed: result25,
 		Denied: result38,
 	}
-	return value39
+	return value39, nil
 }

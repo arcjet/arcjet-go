@@ -308,6 +308,38 @@ func TestLocalEvaluatorWarmsFactoryForFingerprintOnlyRules(t *testing.T) {
 	}
 }
 
+// TestScanSensitiveInfoReturnsGuestError checks that a failed guest call
+// reaches the caller as an error rather than a panic. The detect callback
+// panics on one token; wazero turns a panic in a host function into an error
+// from the guest call.
+func TestScanSensitiveInfoReturnsGuestError(t *testing.T) {
+	detect := func(_ context.Context, tokens []string) []EntityType {
+		if slices.Contains(tokens, "boom") {
+			panic("detect callback failed")
+		}
+		return make([]EntityType, len(tokens))
+	}
+	evaluator, err := newLocalEvaluator(context.Background(), []Rule{
+		SensitiveInfo(SensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{SensitiveInfoEmail}}),
+	}, detect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer evaluator.close(context.Background())
+
+	if _, err := evaluator.scanSensitiveInfo(context.Background(), "boom", nil, []EntityType{SensitiveInfoEmail}, nil, 0); err == nil {
+		t.Fatal("scanSensitiveInfo with a failing guest call: err = nil, want an error")
+	}
+	// Each scan runs on its own instance, so the failure leaves later scans working.
+	outcome, err := evaluator.scanSensitiveInfo(context.Background(), "reach me at test@example.com", nil, []EntityType{SensitiveInfoEmail}, nil, 0)
+	if err != nil {
+		t.Fatalf("scanSensitiveInfo after a failed scan: %v", err)
+	}
+	if len(outcome.Denied) != 1 {
+		t.Fatalf("Denied = %v, want one email", outcome.Denied)
+	}
+}
+
 func TestLocalEvaluatorSkipsFactoryWhenNoRules(t *testing.T) {
 	evaluator, err := newLocalEvaluator(context.Background(), nil, nil)
 	if err != nil {
