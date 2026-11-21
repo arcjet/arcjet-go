@@ -3,7 +3,7 @@ package redact
 import (
 	"context"
 
-	"github.com/tetratelabs/wazero"
+	"github.com/arcjet/arcjet-go/internal/local/guestconfig"
 )
 
 // Callbacks lets the public redact package supply custom detection and
@@ -28,8 +28,11 @@ type Callbacks struct {
 // it across Redact calls.
 //
 // Mirrors jsreq.NewFactory: callbacks in, a ready-to-instantiate factory out.
+// The factory uses guestconfig.RuntimeConfig: a call stops when its context
+// is done, and each instance's memory is capped at
+// guestconfig.MemoryLimitPages.
 func NewFactory(ctx context.Context, cb Callbacks) (*RedactFactory, error) {
-	return NewRedactFactory(ctx, wazero.NewRuntimeConfig(), customRedact{detect: cb.Detect, replace: cb.Replace})
+	return NewRedactFactory(ctx, guestconfig.RuntimeConfig(), customRedact{detect: cb.Detect, replace: cb.Replace})
 }
 
 // customRedact adapts the public Callbacks to the generated IRedactCustomRedact

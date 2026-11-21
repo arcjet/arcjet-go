@@ -3,7 +3,7 @@ package jsreq
 import (
 	"context"
 
-	"github.com/tetratelabs/wazero"
+	"github.com/arcjet/arcjet-go/internal/local/guestconfig"
 )
 
 // Callbacks lets callers override the default fail-open import
@@ -24,10 +24,14 @@ type Callbacks struct {
 // callbacks in, a ready-to-instantiate factory out. Keeping the
 // five-interface wiring inside this package means callers never handle
 // the import interfaces individually.
+//
+// The factory uses guestconfig.RuntimeConfig: a call stops when its context
+// is done, and each instance's memory is capped at
+// guestconfig.MemoryLimitPages.
 func NewFactory(ctx context.Context, cb Callbacks) (*JsReqFactory, error) {
 	return NewJsReqFactory(
 		ctx,
-		wazero.NewRuntimeConfig(),
+		guestconfig.RuntimeConfig(),
 		defaultEmailOverrides{},
 		sensitiveInfoIdentifier{detect: cb.DetectSensitiveInfo},
 		defaultBotVerifier{},
