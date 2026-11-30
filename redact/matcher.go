@@ -12,14 +12,14 @@ type replacementMatcher struct {
 }
 
 type acNode struct {
-	next map[byte]int32
+	next map[byte]int
 	// fail is the node for the longest proper suffix of this node's string
 	// that is also in the automaton.
-	fail int32
+	fail int
 	// longest is the length of the longest text that is a suffix of this
 	// node's string (reversed: a prefix of what follows the position), or 0.
-	longest int32
-	depth   int32
+	longest int
+	depth   int
 }
 
 type replacementMatch struct {
@@ -29,17 +29,17 @@ type replacementMatch struct {
 
 // newReplacementMatcher builds a matcher for texts. Empty texts are ignored.
 func newReplacementMatcher(texts []string) *replacementMatcher {
-	nodes := []acNode{{next: map[byte]int32{}}}
+	nodes := []acNode{{next: map[byte]int{}}}
 	for _, text := range texts {
 		if text == "" {
 			continue
 		}
-		node := int32(0)
+		node := 0
 		for i := len(text) - 1; i >= 0; i-- {
 			child, ok := nodes[node].next[text[i]]
 			if !ok {
-				child = int32(len(nodes))
-				nodes = append(nodes, acNode{next: map[byte]int32{}, depth: nodes[node].depth + 1})
+				child = len(nodes)
+				nodes = append(nodes, acNode{next: map[byte]int{}, depth: nodes[node].depth + 1})
 				nodes[node].next[text[i]] = child
 			}
 			node = child
@@ -47,7 +47,7 @@ func newReplacementMatcher(texts []string) *replacementMatcher {
 		nodes[node].longest = nodes[node].depth
 	}
 	// Breadth first, so a node's failure target is final before its children.
-	queue := make([]int32, 0, len(nodes))
+	queue := make([]int, 0, len(nodes))
 	for _, child := range nodes[0].next {
 		queue = append(queue, child)
 	}
@@ -82,8 +82,8 @@ func (m *replacementMatcher) find(value string) []replacementMatch {
 		return nil
 	}
 	// longestAt[i] is the length of the longest text that starts at i.
-	longestAt := make([]int32, len(value))
-	node := int32(0)
+	longestAt := make([]int, len(value))
+	node := 0
 	for i := len(value) - 1; i >= 0; i-- {
 		b := value[i]
 		for {
@@ -100,7 +100,7 @@ func (m *replacementMatcher) find(value string) []replacementMatch {
 	}
 	var matches []replacementMatch
 	for i := 0; i < len(value); {
-		length := int(longestAt[i])
+		length := longestAt[i]
 		if length == 0 {
 			i++
 			continue

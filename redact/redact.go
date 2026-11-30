@@ -256,8 +256,8 @@ func (r *Redactor) Redact(ctx context.Context, candidate string) (redacted strin
 		for i := range redactions {
 			start := view.Original(int(redactions[i].Start))
 			end := view.Original(int(redactions[i].End))
-			redactions[i].Start = uint32(start)
-			redactions[i].End = uint32(end)
+			redactions[i].Start = offsetToWire(start)
+			redactions[i].End = offsetToWire(end)
 			redactions[i].Original = candidate[start:end]
 		}
 	}
@@ -388,4 +388,17 @@ func matchesInserted(found []replacementMatch, inserted []span) bool {
 		}
 	}
 	return true
+}
+
+// offsetToWire converts a byte offset back to the component's uint32. An
+// offset mapped back through a [utf8view.View] is never larger than the one
+// the component returned, so it always fits.
+func offsetToWire(offset int) uint32 {
+	if offset < 0 {
+		return 0
+	}
+	if offset > math.MaxUint32 {
+		return math.MaxUint32
+	}
+	return uint32(offset)
 }
