@@ -804,3 +804,29 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
+
+// A flush without a deadline returns when its context is cancelled, even after
+// a capture woke it and it went back to waiting.
+func TestCaptureDeliveryFlushReturnsOnCancelAfterWake(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	defer close(release)
+	d := newCaptureDelivery(captureDeliveryOptions{
+		queueSize: 10, batchSize: 1, batchDelay: time.Hour, diagnose: nopCaptureDiagnose,
+		send: func([]*decidev2.CaptureEvent) error { started <- struct{}{}; <-release; return nil },
+	})
+	d.capture(normalizeCaptureEvent(CaptureEvent{Action: "in-flight"}, nopCaptureDiagnose))
+	<-started
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); d.flush(ctx) }()
+	time.Sleep(20 * time.Millisecond)
+	d.capture(normalizeCaptureEvent(CaptureEvent{Action: "after"}, nopCaptureDiagnose))
+	time.Sleep(20 * time.Millisecond) // flush wakes and waits again before cancel
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("flush did not return")
+	}
+}
