@@ -388,8 +388,9 @@ func (c *GuardClient) refreshAndRetry(
 
 func guardTransportFailure(err error, request *decidev2.GuardRequest) GuardDecision {
 	failure := guardErrorDecision("TRANSPORT_ERROR", err.Error())
-	switch connect.CodeOf(err) {
-	case connect.CodeUnavailable, connect.CodeDeadlineExceeded, connect.CodeInternal, connect.CodeUnknown:
+	code := connect.CodeOf(err)
+	if code == connect.CodeUnavailable || code == connect.CodeDeadlineExceeded ||
+		code == connect.CodeInternal || code == connect.CodeUnknown {
 		failure.overridableUnavailable = !hasLocalLiveDenial(request)
 	}
 	return failure

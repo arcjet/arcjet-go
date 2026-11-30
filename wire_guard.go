@@ -103,11 +103,11 @@ func (d GuardDecision) ErrorResults() []GuardRuleResult {
 	}
 	for _, r := range d.PolicyResults {
 		if r.Error != nil {
-			out = append(out, erroredGuardRuleResult("", "", r.Error.Code, r.Error.Message))
+			out = append(out, erroredGuardRuleResult(r.Error.Code, r.Error.Message))
 		}
 	}
 	if d.PolicyEvaluation != nil && (d.PolicyEvaluation.Status == GuardPolicyStatusIncomplete || d.PolicyEvaluation.Status == GuardPolicyStatusUnavailable) {
-		out = append(out, erroredGuardRuleResult("", "", "REMOTE_POLICY_UNAVAILABLE", "remote Guard policy was unavailable"))
+		out = append(out, erroredGuardRuleResult("REMOTE_POLICY_UNAVAILABLE", "remote Guard policy was unavailable"))
 	}
 	return out
 }
@@ -418,17 +418,13 @@ func guardErrorDecision(code, message string) GuardDecision {
 	return GuardDecision{
 		Conclusion: ConclusionDeny,
 		Reason:     ReasonError,
-		Results:    []GuardRuleResult{erroredGuardRuleResult("", "", code, message)},
+		Results:    []GuardRuleResult{erroredGuardRuleResult(code, message)},
 	}
 }
 
-// erroredGuardRuleResult builds the fail-open errored result for a rule (or
-// the decision itself) that could not be processed. ConfigID/InputID are set
-// when the failing rule is known, so rule-level correlation still works.
-func erroredGuardRuleResult(configID, inputID, code, message string) GuardRuleResult {
+// erroredGuardRuleResult describes an error without rule correlation.
+func erroredGuardRuleResult(code, message string) GuardRuleResult {
 	return GuardRuleResult{
-		ConfigID:   configID,
-		InputID:    inputID,
 		Conclusion: ConclusionAllow,
 		Reason:     ReasonError,
 		Error:      &ArcjetError{Code: code, Message: message},
@@ -492,7 +488,7 @@ func enforcedGuardDecision(resp *decidev2.GuardResponse, request *decidev2.Guard
 	if requiredGuardCheckIncomplete(decision, request.GetRuleSubmissions(), resp.GetDecision().GetRuleResults()) {
 		decision.overridableUnavailable = !hasLocalLiveDenial(request) && !hasReturnedDenial(decision)
 		decision.Conclusion, decision.Reason = ConclusionDeny, ReasonError
-		decision.Results = append(decision.Results, erroredGuardRuleResult("", "", "REQUIRED_RULE_INCOMPLETE", "A required Guard rule could not be evaluated"))
+		decision.Results = append(decision.Results, erroredGuardRuleResult("REQUIRED_RULE_INCOMPLETE", "A required Guard rule could not be evaluated"))
 	} else if decision.HasFailedOpen() {
 		decision.requiredChecksCompleted = true
 	}
@@ -527,7 +523,7 @@ func hasReturnedDenial(decision GuardDecision) bool {
 	return false
 }
 
-func requiredGuardCheckIncomplete(decision GuardDecision, submissions []*decidev2.GuardRuleSubmission, results []*decidev2.GuardRuleResult) bool {
+func guardPolicyIncomplete(decision GuardDecision) bool {
 	if policy := decision.PolicyEvaluation; policy != nil &&
 		(policy.RefreshRequired || policy.Status == GuardPolicyStatusUnavailable || policy.Status == GuardPolicyStatusIncomplete) {
 		return true
@@ -536,6 +532,13 @@ func requiredGuardCheckIncomplete(decision GuardDecision, submissions []*decidev
 		if warning.Code == "AJ1023" {
 			return true
 		}
+	}
+	return false
+}
+
+func requiredGuardCheckIncomplete(decision GuardDecision, submissions []*decidev2.GuardRuleSubmission, results []*decidev2.GuardRuleResult) bool {
+	if guardPolicyIncomplete(decision) {
+		return true
 	}
 	type proofKey struct {
 		configID, inputID string
@@ -563,6 +566,8 @@ func requiredGuardCheckIncomplete(decision GuardDecision, submissions []*decidev
 				complete[key]++
 			case decidev2.GuardConclusion_GUARD_CONCLUSION_DENY:
 				denied[key] = true
+			case decidev2.GuardConclusion_GUARD_CONCLUSION_UNSPECIFIED:
+				// The result supplies no verdict.
 			}
 		}
 	}
@@ -571,10 +576,7 @@ func requiredGuardCheckIncomplete(decision GuardDecision, submissions []*decidev
 			continue
 		}
 		rule := submission.GetRule()
-		if custom := rule.GetLocalCustom(); custom != nil && custom.GetResultComputed().GetConclusion() != decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW {
-			return true
-		}
-		if sensitive := rule.GetLocalSensitiveInfo(); sensitive != nil && sensitive.GetResultComputed().GetConclusion() != decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW {
+		if localGuardCheckIncomplete(rule) {
 			return true
 		}
 		kind := guardSubmissionType(rule)
@@ -585,6 +587,17 @@ func requiredGuardCheckIncomplete(decision GuardDecision, submissions []*decidev
 		complete[key]--
 	}
 	return false
+}
+
+func localGuardCheckIncomplete(rule *decidev2.GuardRule) bool {
+	switch local := rule.GetRule().(type) {
+	case *decidev2.GuardRule_LocalCustom:
+		return local.LocalCustom.GetResultComputed().GetConclusion() != decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW
+	case *decidev2.GuardRule_LocalSensitiveInfo:
+		return local.LocalSensitiveInfo.GetResultComputed().GetConclusion() != decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW
+	default:
+		return false
+	}
 }
 
 func guardSubmissionType(rule *decidev2.GuardRule) decidev2.GuardRuleType {

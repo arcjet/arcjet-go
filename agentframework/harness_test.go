@@ -42,7 +42,41 @@ func (f *fakeDecide) Guard(_ context.Context, req *connect.Request[decidev2.Guar
 	if f.err != nil {
 		return nil, f.err
 	}
-	return connect.NewResponse(f.resp), nil
+	response := proto.CloneOf(f.resp)
+	if response.GetDecision().GetConclusion() == decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW {
+		for _, submission := range req.Msg.GetRuleSubmissions() {
+			result := allowedSubmissionResult(submission)
+			if result != nil {
+				response.Decision.RuleResults = append(response.Decision.RuleResults, result)
+			}
+		}
+	}
+	return connect.NewResponse(response), nil
+}
+
+func allowedSubmissionResult(submission *decidev2.GuardRuleSubmission) *decidev2.GuardRuleResult {
+	result := &decidev2.GuardRuleResult{
+		ResultId: "gres_allow",
+		ConfigId: submission.GetConfigId(),
+		InputId:  submission.GetInputId(),
+		Mode:     submission.GetMode(),
+	}
+	allow := decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW
+	switch submission.GetRule().GetRule().(type) {
+	case *decidev2.GuardRule_DetectPromptInjection:
+		result.Type = decidev2.GuardRuleType_GUARD_RULE_TYPE_PROMPT_INJECTION
+		result.Result = &decidev2.GuardRuleResult_PromptInjection{
+			PromptInjection: &decidev2.ResultPromptInjection{Conclusion: allow},
+		}
+	case *decidev2.GuardRule_TokenBucket:
+		result.Type = decidev2.GuardRuleType_GUARD_RULE_TYPE_TOKEN_BUCKET
+		result.Result = &decidev2.GuardRuleResult_TokenBucket{
+			TokenBucket: &decidev2.ResultTokenBucket{Conclusion: allow},
+		}
+	default:
+		return nil
+	}
+	return result
 }
 
 func (f *fakeDecide) GetGuardPolicy(context.Context, *connect.Request[decidev2.GetGuardPolicyRequest]) (*connect.Response[decidev2.GetGuardPolicyResponse], error) {

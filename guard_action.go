@@ -229,7 +229,7 @@ func GuardAction[T any](ctx context.Context, client *GuardClient, policy GuardAc
 	misconfigured := guardCalled && errors.Is(guardErr, ErrGuardMisconfigured)
 
 	degraded := false
-	if guardErr != nil || !decision.IsAllowed() || decision.HasFailedOpen() {
+	if guardActionUnavailable(decision, guardErr) {
 		if (decision.IsDenied() && !decision.overridableUnavailable) || misconfigured || policy.OnGuardError != OnGuardErrorAllow {
 			captureGuardOutcome(client, policy, correlationID, decision.ID, guardOutcomeUnavailable)
 			unavailable := &GuardUnavailableError{Action: policy.Action, Err: guardErr}
@@ -257,4 +257,8 @@ func GuardAction[T any](ctx context.Context, client *GuardClient, policy GuardAc
 	}
 	captureGuardOutcome(client, policy, correlationID, decision.ID, outcome)
 	return out, nil
+}
+
+func guardActionUnavailable(decision GuardDecision, err error) bool {
+	return err != nil || !decision.IsAllowed() || decision.HasFailedOpen()
 }

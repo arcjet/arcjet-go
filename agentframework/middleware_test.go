@@ -166,7 +166,10 @@ func TestGuardMiddlewareInboundSeesOnlyTheNewTurn(t *testing.T) {
 		t.Fatalf("screened = %q, want exactly the new message each turn", screened)
 	}
 	// The provider, by contrast, did see history on the second turn.
-	if len(runner.seen) != 2 || len(runner.seen[1]) <= len(runner.seen[0]) {
+	if len(runner.seen) != 2 {
+		t.Fatalf("provider called %d times, want two calls", len(runner.seen))
+	}
+	if len(runner.seen[1]) <= len(runner.seen[0]) {
 		t.Fatalf("provider saw %d then %d messages; expected history to grow", len(runner.seen[0]), len(runner.seen[1]))
 	}
 }
