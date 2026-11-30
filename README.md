@@ -830,9 +830,20 @@ the redacted text and a nil `unredact`, when `unredact` could not restore the
 text reliably: the text already contains a replacement `Redact` would produce,
 or one replacement stands for different values.
 
-Each `Redact` call numbers its placeholders from `#0`, so two calls can produce
-the same placeholder for different values. Only use an `unredact` function on
-text derived from its own call's output. See the
+Each `Redact` call numbers its placeholders from `#0`; they do not identify
+which call created them. Two calls that redact different emails can both
+produce `<Redacted email #0>`. Applying one call's `unredact` to the other
+call's output silently inserts the wrong email. This mix-up is not detected.
+
+For a chat conversation, redact the whole text sent to the model in one call
+and use only its paired `unredact` on the reply. If you redact turns
+separately, keep each redacted turn and its `unredact` together; do not apply
+one turn's function to a combined reply containing other turns' placeholders.
+To restore a reply containing placeholders from multiple calls, use
+`Options.Replace` to give every call a distinct namespace and every detected
+entity a non-empty replacement unique within that call. Do not fall back to
+the default placeholders for any entity. Keep each function with its namespace
+and apply it only to text containing that call's replacements. See the
 [Redaction docs](https://docs.arcjet.com/redact) for more details.
 
 ## Shield WAF
