@@ -60,3 +60,34 @@ func TestDetectFindsCardsWithTheRecognizerWhenCardDetectionFails(t *testing.T) {
 		t.Fatalf("clean text: denied %+v, error %v", clean.Denied, err)
 	}
 }
+
+func TestDetectFallbackCardDoesNotHideADenial(t *testing.T) {
+	saved := detectCardNumbers
+	detectCardNumbers = func(context.Context, string) ([]arcjet.DetectedSensitiveInfoEntity, error) {
+		return nil, errors.New("card detection failed")
+	}
+	defer func() { detectCardNumbers = saved }()
+
+	// An 18-digit Luhn-valid number the recognizer reads as a card but card
+	// detection does not: the model's bank account is still denied.
+	text := "acct 400000000000000002"
+	bankAccount := func(value string) []DetectedSpan {
+		return []DetectedSpan{{Start: 5, End: len(value), Type: arcjet.SensitiveInfoBankAccount}}
+	}
+	b, err := New(Options{Recognizers: []Recognizer{bankAccount}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deny := arcjet.SensitiveInfoEntities{Deny: true, Entities: []arcjet.EntityType{arcjet.SensitiveInfoBankAccount}}
+	res, err := b.Detect(context.Background(), arcjet.SensitiveInfoBackendContext{}, text, deny, nil)
+	if err != nil {
+		t.Fatalf("Detect error = %v", err)
+	}
+	found := false
+	for _, e := range res.Denied {
+		found = found || e.Type == arcjet.SensitiveInfoBankAccount
+	}
+	if !found {
+		t.Fatalf("denied %+v, want the bank account", res.Denied)
+	}
+}
