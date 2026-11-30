@@ -225,26 +225,13 @@ func (c *GuardClient) guardRPC(ctx context.Context, req *connect.Request[decidev
 // handle the error. These are not fail-open: they reflect misuse or
 // misconfiguration, not runtime degradation.
 //
-// Runtime degradation — a transport failure reaching the Decide service — is
-// fail-open: the returned decision is a usable ALLOW carrying a synthetic
-// errored result (code TRANSPORT_ERROR) alongside the non-nil error. A caller
-// that ignores the error still gets a decision where [GuardDecision.HasFailedOpen]
-// reports true and [GuardDecision.ErrorResults] surfaces the failure, so a
-// fail-closed policy stays honest. A missing or malformed response is also
-// fail-open (synthesized by guardDecisionFromProto), but returns a nil error.
+// A failed RPC, malformed response, unavailable policy, or incomplete live
+// rule produces a DENY with ReasonError and diagnostic rule results. Transport
+// failures also return the original error. Dry-run rules remain observational.
 //
-// Each call to the Decide service is bounded by a two-second default when ctx
-// carries no deadline, so a connection the service accepts and then stops
-// answering cannot block the caller indefinitely. A caller's own deadline is
-// never replaced, whether it is shorter or longer. The bound covers the
-// service call only: local policy preparation and rule evaluation terminate on
-// their own, and timing them out would fail the Guard open because the SDK was
-// slow rather than because Arcjet was unreachable.
-//
-// Expiry is runtime degradation rather than misuse, so it is reported as the
-// transport failure it is, by the fail-open path above: a usable ALLOW
-// carrying a TRANSPORT_ERROR result, alongside a non-nil *connect.Error whose
-// message is "deadline_exceeded: context deadline exceeded".
+// The Decide RPC has a two-second default deadline when ctx carries no
+// deadline. A caller-supplied deadline is preserved. Deadline expiry returns
+// a denial with a TRANSPORT_ERROR result and the underlying Connect error.
 //
 // Test it with connect.CodeOf(err) == connect.CodeDeadlineExceeded, not with
 // errors.Is(err, [context.DeadlineExceeded]). Whether the error unwraps to
@@ -263,7 +250,7 @@ func (c *GuardClient) Guard(ctx context.Context, req GuardRequest) (GuardDecisio
 		return GuardDecision{}, fmt.Errorf("%w: %w", ErrGuardMisconfigured, err)
 	}
 	// Actor and CorrelationID are protobuf strings; one that is not valid
-	// UTF-8 would fail the whole call to marshal, and it would fail open.
+	// UTF-8 would fail the whole call to marshal, and deny the call.
 	req.CorrelationID = latin1IfInvalidUTF8(req.CorrelationID)
 	if req.Actor != nil {
 		actor := latin1IfInvalidUTF8(*req.Actor)
@@ -316,7 +303,7 @@ func (c *GuardClient) Guard(ctx context.Context, req GuardRequest) (GuardDecisio
 	// Trim to the SDK ceiling across every metadata map on the request — the
 	// envelope plus one per rule — so an oversized blob cannot push the request
 	// past the 1 MiB protocol limit and get it rejected. A rejected request is a
-	// fail open, which would let metadata affect the decision.
+	// deny, which would let metadata affect the decision.
 	budgetMaps := make([]map[string]string, 0, len(submissions)+1)
 	budgetMaps = append(budgetMaps, wireReq.GetMetadataJson())
 	for _, sub := range submissions {
@@ -330,11 +317,7 @@ func (c *GuardClient) Guard(ctx context.Context, req GuardRequest) (GuardDecisio
 	connectReq.Header().Set("User-Agent", c.userAgent)
 	resp, err := c.guardRPC(ctx, connectReq)
 	if err != nil {
-		// Fail open: a transport failure is runtime degradation, not a
-		// programmer error. Return a usable ALLOW carrying a synthetic errored
-		// result so HasFailedOpen()/ErrorResults() flag it even if the caller
-		// ignores err.
-		return withLocalWarnings(guardErrorDecision("TRANSPORT_ERROR", err.Error()), warnings), err
+		return withLocalWarnings(guardTransportFailure(err, wireReq), warnings), err
 	}
 	return c.refreshAndRetry(ctx, resp, guardRetry{
 		req:            req,
@@ -374,7 +357,7 @@ func (c *GuardClient) refreshAndRetry(
 		state.prepared.revision != evaluation.GetRevision()
 	if !state.prepared.hasLocal || evaluation == nil ||
 		(!evaluation.GetRefreshRequired() && !staleRevision) {
-		return withLocalWarnings(guardDecisionFromProto(resp.Msg), state.warnings), nil
+		return withLocalWarnings(enforcedGuardDecision(resp.Msg, state.wireReq), state.warnings), nil
 	}
 
 	prepared, err := c.policy.prepare(ctx, state.req.Label, state.req.Inputs, true)
@@ -398,9 +381,18 @@ func (c *GuardClient) refreshAndRetry(
 	}
 	resp, err = c.guardRPC(ctx, state.connectReq)
 	if err != nil {
-		return withLocalWarnings(guardErrorDecision("TRANSPORT_ERROR", err.Error()), state.warnings), err
+		return withLocalWarnings(guardTransportFailure(err, state.wireReq), state.warnings), err
 	}
-	return withLocalWarnings(guardDecisionFromProto(resp.Msg), state.warnings), nil
+	return withLocalWarnings(enforcedGuardDecision(resp.Msg, state.wireReq), state.warnings), nil
+}
+
+func guardTransportFailure(err error, request *decidev2.GuardRequest) GuardDecision {
+	failure := guardErrorDecision("TRANSPORT_ERROR", err.Error())
+	switch connect.CodeOf(err) {
+	case connect.CodeUnavailable, connect.CodeDeadlineExceeded, connect.CodeInternal, connect.CodeUnknown:
+		failure.overridableUnavailable = !hasLocalLiveDenial(request)
+	}
+	return failure
 }
 
 // reportLocalPolicyDenial makes a best-effort, privacy-safe Guard call so the
@@ -440,7 +432,7 @@ func localPolicyDenialRequest(req GuardRequest, userAgent string, start time.Tim
 }
 
 func localPolicyReportedDecision(resp *decidev2.GuardResponse, fallback GuardDecision) GuardDecision {
-	if resp.GetDecision() == nil || resp.GetDecision().GetId() == "" {
+	if resp.GetDecision().GetConclusion() != decidev2.GuardConclusion_GUARD_CONCLUSION_DENY || resp.GetDecision().GetId() == "" {
 		return fallback
 	}
 	return guardDecisionFromProto(resp)
@@ -633,7 +625,7 @@ func (r *GuardTokenBucketRule) DeniedResult(d GuardDecision) *GuardTokenBucketRe
 }
 
 // ErrorResult returns this rule's error if it failed to evaluate, or nil
-// otherwise. Errors are fail-open (the conclusion stays ALLOW), so an errored
+// otherwise. Errors carry a rule diagnostic, so an errored
 // rule never surfaces through Result or DeniedResult — this is the only
 // accessor that returns it. Correlated by ConfigID like the other accessors.
 func (r *GuardTokenBucketRule) ErrorResult(d GuardDecision) *ArcjetError {
@@ -733,7 +725,7 @@ func (r *GuardFixedWindowRule) DeniedResult(d GuardDecision) *GuardFixedWindowRe
 }
 
 // ErrorResult returns this rule's error if it failed to evaluate, or nil
-// otherwise. Errors are fail-open, so an errored rule never surfaces through
+// otherwise. Rule errors have their own result and never surface through
 // Result or DeniedResult — this is the only accessor that returns it.
 func (r *GuardFixedWindowRule) ErrorResult(d GuardDecision) *ArcjetError {
 	for _, res := range d.Results {
@@ -832,7 +824,7 @@ func (r *GuardSlidingWindowRule) DeniedResult(d GuardDecision) *GuardSlidingWind
 }
 
 // ErrorResult returns this rule's error if it failed to evaluate, or nil
-// otherwise. Errors are fail-open, so an errored rule never surfaces through
+// otherwise. Rule errors have their own result and never surface through
 // Result or DeniedResult — this is the only accessor that returns it.
 func (r *GuardSlidingWindowRule) ErrorResult(d GuardDecision) *ArcjetError {
 	for _, res := range d.Results {
@@ -901,7 +893,7 @@ func (r *GuardPromptInjectionRule) DeniedResult(d GuardDecision) *GuardPromptRes
 }
 
 // ErrorResult returns this rule's error if it failed to evaluate, or nil
-// otherwise. Errors are fail-open, so an errored rule never surfaces through
+// otherwise. Rule errors have their own result and never surface through
 // Result or DeniedResult — this is the only accessor that returns it.
 func (r *GuardPromptInjectionRule) ErrorResult(d GuardDecision) *ArcjetError {
 	for _, res := range d.Results {
@@ -970,7 +962,7 @@ func (r *GuardModerateContentRule) DeniedResult(d GuardDecision) *GuardModerateC
 }
 
 // ErrorResult returns this rule's error if it failed to evaluate, or nil
-// otherwise. Errors are fail-open, so an errored rule never surfaces through
+// otherwise. Rule errors have their own result and never surface through
 // Result or DeniedResult — this is the only accessor that returns it.
 func (r *GuardModerateContentRule) ErrorResult(d GuardDecision) *ArcjetError {
 	for _, res := range d.Results {
@@ -1077,7 +1069,7 @@ func (r *GuardSensitiveInfoRule) DeniedResult(d GuardDecision) *GuardSensitiveIn
 }
 
 // ErrorResult returns this rule's error if it failed to evaluate, or nil
-// otherwise. Errors are fail-open, so an errored rule never surfaces through
+// otherwise. Rule errors have their own result and never surface through
 // Result or DeniedResult — this is the only accessor that returns it.
 func (r *GuardSensitiveInfoRule) ErrorResult(d GuardDecision) *ArcjetError {
 	for _, res := range d.Results {
@@ -1221,7 +1213,7 @@ func (r *GuardCustomRule) DeniedResult(d GuardDecision) *GuardLocalCustomResult 
 }
 
 // ErrorResult returns this rule's error if it failed to evaluate, or nil
-// otherwise. Errors are fail-open, so an errored rule never surfaces through
+// otherwise. Rule errors have their own result and never surface through
 // Result or DeniedResult — this is the only accessor that returns it.
 func (r *GuardCustomRule) ErrorResult(d GuardDecision) *ArcjetError {
 	for _, res := range d.Results {

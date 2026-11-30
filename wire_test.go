@@ -405,13 +405,13 @@ func TestParseGuardReasonEdges(t *testing.T) {
 	}
 }
 
-func TestGuardDecisionFromProtoNilFailsOpen(t *testing.T) {
+func TestGuardDecisionFromProtoNilDenies(t *testing.T) {
 	d := guardDecisionFromProto(nil)
-	if !d.IsAllowed() {
-		t.Error("nil response should fail open (allow)")
+	if !d.IsDenied() {
+		t.Error("nil response must deny")
 	}
-	if !d.HasFailedOpen() {
-		t.Error("nil response should be marked failed-open")
+	if d.HasFailedOpen() {
+		t.Error("nil response must not fail open")
 	}
 	if len(d.ErrorResults()) != 1 {
 		t.Error("nil response should surface one errored result")

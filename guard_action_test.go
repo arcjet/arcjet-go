@@ -147,8 +147,8 @@ func TestGuardActionUnavailableFailsClosedByDefault(t *testing.T) {
 	if unavailable.Err == nil {
 		t.Fatal("Err must carry the transport error")
 	}
-	if unavailable.Decision == nil || !unavailable.Decision.HasFailedOpen() {
-		t.Fatalf("Decision = %+v, want the fail-open decision", unavailable.Decision)
+	if unavailable.Decision == nil || !unavailable.Decision.IsDenied() {
+		t.Fatalf("Decision = %+v, want a denial", unavailable.Decision)
 	}
 	events := flushedEvents(client, handler)
 	if len(events) != 1 || events[0].GetMetadataJson()["outcome"] != `"unavailable"` {
@@ -175,7 +175,31 @@ func TestGuardActionOutOfRangePostureFailsClosed(t *testing.T) {
 	}
 }
 
-func TestGuardActionUnavailableAllowRunsDegraded(t *testing.T) {
+func TestGuardActionRequiresLiveResults(t *testing.T) {
+	for _, mode := range []Mode{ModeLive, ModeDryRun} {
+		limit, err := GuardTokenBucket(GuardTokenBucketOptions{
+			Mode: mode, RefillRate: 1, Interval: time.Minute, Capacity: 10,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// This response is ALLOW but omits the submitted rule's result.
+		client := newGuardActionTestClient(t, &testGuardHandler{resp: guardActionAllowResponse()})
+		ran := false
+		_, err = GuardAction(context.Background(), client, GuardActionPolicy{
+			Action: "tool.execute", Rules: []GuardRuleInput{limit.Key("user", 1)},
+		}, func(context.Context) (struct{}, error) { ran = true; return struct{}{}, nil })
+		if mode == ModeLive {
+			if _, ok := errors.AsType[*GuardUnavailableError](err); !ok || ran {
+				t.Fatalf("missing live result authorized the action: ran %t, err %v", ran, err)
+			}
+		} else if err != nil || !ran {
+			t.Fatalf("missing dry-run result blocked the action: ran %t, err %v", ran, err)
+		}
+	}
+}
+
+func TestGuardActionUnavailableAllowsExplicitOverride(t *testing.T) {
 	handler := &testGuardHandler{errToReturn: errors.New("decide unreachable")}
 	client := newGuardActionTestClient(t, handler)
 	out, err := GuardAction(context.Background(), client, GuardActionPolicy{Action: "order.looked-up", OnGuardError: OnGuardErrorAllow},
@@ -186,6 +210,25 @@ func TestGuardActionUnavailableAllowRunsDegraded(t *testing.T) {
 	events := flushedEvents(client, handler)
 	if len(events) != 1 || events[0].GetMetadataJson()["outcome"] != `"degraded"` {
 		t.Fatalf("events = %v", events)
+	}
+}
+
+func TestGuardActionOverridePreservesLocalDenialOnOutage(t *testing.T) {
+	client := newGuardActionTestClient(t, &testGuardHandler{errToReturn: errors.New("decide unreachable")})
+	rule, err := GuardCustom(GuardCustomOptions{Mode: ModeLive, Func: func(context.Context, map[string]string) (GuardCustomResult, error) {
+		return GuardCustomResult{Conclusion: ConclusionDeny}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = GuardAction(context.Background(), client, GuardActionPolicy{
+		Action: "tool.execute", Rules: []GuardRuleInput{rule.Input(nil)}, OnGuardError: OnGuardErrorAllow,
+	}, func(context.Context) (int, error) {
+		t.Fatal("action ran after a local denial")
+		return 0, nil
+	})
+	if err == nil {
+		t.Fatal("expected the action to be blocked")
 	}
 }
 
@@ -315,7 +358,7 @@ func TestGuardActionUnbindableRuleDeniesUnderAllow(t *testing.T) {
 }
 
 func TestGuardActionResolveReplacesStaticInputs(t *testing.T) {
-	handler := &testGuardHandler{resp: guardActionAllowResponse()}
+	handler := &testGuardHandler{}
 	client := newGuardActionTestClient(t, handler)
 	limit, err := GuardTokenBucket(GuardTokenBucketOptions{Mode: ModeLive, RefillRate: 1, Interval: time.Minute, Capacity: 10})
 	if err != nil {
@@ -423,7 +466,7 @@ func partialAllowResponse() *decidev2.GuardResponse {
 	}}
 }
 
-func TestGuardActionFailedOpenDecisionWithoutErrorIsUnevaluated(t *testing.T) {
+func TestGuardActionRejectsIncompleteResponseByDefault(t *testing.T) {
 	// Under the default posture the action is blocked even though Guard
 	// returned no error: the decision itself reports it failed open.
 	handler := &testGuardHandler{resp: partialAllowResponse()}
@@ -439,9 +482,9 @@ func TestGuardActionFailedOpenDecisionWithoutErrorIsUnevaluated(t *testing.T) {
 		t.Fatal("fn ran on a decision that failed open")
 	}
 	if unavailable.Err != nil {
-		t.Fatalf("Err = %v, want nil: Guard returned no error, the decision failed open", unavailable.Err)
+		t.Fatalf("Err = %v, want nil: Guard returned no error, the decision reported an incomplete check", unavailable.Err)
 	}
-	if unavailable.Decision == nil || unavailable.Decision.ID != "gdec_partial" || !unavailable.Decision.HasFailedOpen() {
+	if unavailable.Decision == nil || unavailable.Decision.ID != "gdec_partial" || !unavailable.Decision.IsDenied() {
 		t.Fatalf("Decision = %+v", unavailable.Decision)
 	}
 	events := flushedEvents(client, handler)
@@ -449,9 +492,7 @@ func TestGuardActionFailedOpenDecisionWithoutErrorIsUnevaluated(t *testing.T) {
 		t.Fatalf("events = %v", events)
 	}
 
-	// Under allow the action runs, the outcome is degraded, and the decision
-	// ID is kept: this is the record that says policy judged the action in
-	// part, as opposed to not at all.
+	// An explicit availability override allows execution and records degradation.
 	handler = &testGuardHandler{resp: partialAllowResponse()}
 	client = newGuardActionTestClient(t, handler)
 	out, err := GuardAction(context.Background(), client, GuardActionPolicy{Action: "refund.issued", OnGuardError: OnGuardErrorAllow},
@@ -530,15 +571,15 @@ func TestGuardActionUnrecognisedConclusionFailsClosed(t *testing.T) {
 	}
 	// The guard call happened and returned a real decision: an empty
 	// Conclusion must not be mistaken for no decision at all.
-	if unavailable.Decision == nil || unavailable.Decision.ID != "gdec_unspecified" {
-		t.Fatalf("Decision = %+v, want the fixture's decision kept", unavailable.Decision)
+	if unavailable.Decision == nil || !unavailable.Decision.IsDenied() {
+		t.Fatalf("Decision = %+v, want a denial", unavailable.Decision)
 	}
 	events := flushedEvents(client, handler)
-	if len(events) != 1 || events[0].GetMetadataJson()["outcome"] != `"unavailable"` || events[0].GetDecisionId() != "gdec_unspecified" {
+	if len(events) != 1 || events[0].GetMetadataJson()["outcome"] != `"unavailable"` || events[0].GetDecisionId() != "" {
 		t.Fatalf("events = %v", events)
 	}
 
-	// Under allow the action runs, degraded, and the decision ID is kept.
+	// An explicit override permits execution after an unusable decision.
 	handler = &testGuardHandler{resp: guardActionUnspecifiedConclusionResponse()}
 	client = newGuardActionTestClient(t, handler)
 	out, err := GuardAction(context.Background(), client, GuardActionPolicy{Action: "refund.issued", OnGuardError: OnGuardErrorAllow},
@@ -550,8 +591,8 @@ func TestGuardActionUnrecognisedConclusionFailsClosed(t *testing.T) {
 	if len(events) != 1 || events[0].GetMetadataJson()["outcome"] != `"degraded"` {
 		t.Fatalf("events = %v", events)
 	}
-	if events[0].GetDecisionId() != "gdec_unspecified" {
-		t.Fatalf("decision id = %q, want gdec_unspecified kept on a degraded outcome", events[0].GetDecisionId())
+	if events[0].GetDecisionId() != "" {
+		t.Fatalf("decision id = %q, want no decision ID for a malformed response", events[0].GetDecisionId())
 	}
 }
 
@@ -594,19 +635,18 @@ func TestGuardActionDenyWinsOverCoOccurringError(t *testing.T) {
 	}
 }
 
-func TestGuardActionDegradedThenFnErrorCapturesError(t *testing.T) {
-	// An action that ran and then failed records "error", which takes
-	// precedence over the degraded condition.
+func TestGuardActionExplicitOverridePreservesFunctionError(t *testing.T) {
+	// An explicitly allowed action can still fail on its own.
 	handler := &testGuardHandler{errToReturn: errors.New("decide unreachable")}
 	client := newGuardActionTestClient(t, handler)
 	sentinel := errors.New("db down")
 	_, err := GuardAction(context.Background(), client, GuardActionPolicy{Action: "refund.issued", OnGuardError: OnGuardErrorAllow},
 		func(context.Context) (int, error) { return 0, sentinel })
 	if !errors.Is(err, sentinel) {
-		t.Fatalf("err = %v, want the fn error unchanged", err)
+		t.Fatalf("err = %v, want the function error", err)
 	}
 	events := flushedEvents(client, handler)
 	if len(events) != 1 || events[0].GetMetadataJson()["outcome"] != `"error"` {
-		t.Fatalf("events = %v, want outcome error taking precedence over degraded", events)
+		t.Fatalf("events = %v, want outcome error", events)
 	}
 }

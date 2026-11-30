@@ -104,7 +104,7 @@ func TestGuardActionDeniesEveryMisconfiguredClassUnderAllow(t *testing.T) {
 
 // Degradation is the other class and must still honour OnGuardError, or the
 // marker would have made the helper fail closed on every outage.
-func TestGuardActionStillAllowsOnDegradation(t *testing.T) {
+func TestGuardActionAllowsExplicitTransportDegradation(t *testing.T) {
 	handler := &testGuardHandler{errToReturn: errors.New("transport boom")}
 	client := newGuardTestClient(t, handler)
 	ran := false
@@ -112,9 +112,9 @@ func TestGuardActionStillAllowsOnDegradation(t *testing.T) {
 		GuardActionPolicy{Action: "a.b", OnGuardError: OnGuardErrorAllow},
 		func(context.Context) (struct{}, error) { ran = true; return struct{}{}, nil })
 	if err != nil {
-		t.Fatalf("err = %v, want nil under allow on degradation", err)
+		t.Fatalf("err = %v, want an allowed outcome", err)
 	}
 	if !ran {
-		t.Fatal("fn did not run; degradation must still honour OnGuardErrorAllow")
+		t.Fatal("fn did not run under an explicit availability override")
 	}
 }

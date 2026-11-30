@@ -1004,6 +1004,19 @@ detection (via `GuardSensitiveInfo`), and custom rules.
 Use `Capture` to record what the application did after a Guard call — visibility
 data, never a security decision.
 
+### Migrating to fail-closed Guard
+
+This is a breaking behavior change for direct `Guard` callers. A timeout,
+unavailable response, or missing or invalid live-rule verdict now returns
+`ConclusionDeny` with `ReasonError`. A missing result could previously look
+like an ordinary allow. Inspect `decision.ErrorResults()` and handle any RPC
+error alongside the decision.
+
+`GuardAction` blocks by default. Set `OnGuardError: arcjet.OnGuardErrorAllow`
+on an individual action to proceed after an eligible availability failure.
+A Guard service denial or a known live-rule denial still blocks. HTTP
+`Protect` retains its existing failure behavior.
+
 ### How it differs from `NewClient`
 
 | | `NewClient` (request protection) | `NewGuardClient` (guard) |
@@ -1071,14 +1084,6 @@ func GetWeather(ctx context.Context, userID, message string) error {
 		},
 	})
 	if err != nil {
-		log.Printf("arcjet guard: %v", err)
-	}
-	if decision.HasFailedOpen() {
-		// Guard itself fails open. This tool is sensitive, so fail closed.
-		return errors.New("guard unavailable; refusing to run the tool")
-	}
-	if err != nil {
-		// Programmer errors return no usable decision and must be handled.
 		return fmt.Errorf("guard could not evaluate request: %w", err)
 	}
 	if decision.IsDenied() {
@@ -1103,32 +1108,18 @@ func GetWeather(ctx context.Context, userID, message string) error {
 > stay greppable, and the dashboard groups by them. Interpolation produces a
 > sea of distinct-looking entries instead of one bucket per operation.
 
-`Guard()` is the low-level API and fails **open** on runtime degradation: it
-returns an `ALLOW` decision for which `HasFailedOpen()` is `true`. For a
-sensitive tool call or action, wrap it in [`GuardAction`](#agent-helpers)
-instead, which fails **closed** by default and records the outcome. The
-example above shows the manual gate `GuardAction` replaces.
+Direct `Guard()` denies when a required evaluation is incomplete. A transport
+failure returns `ConclusionDeny`, `ReasonError`, and the original RPC error.
+For older clients, `HasFailedOpen()` identifies signaled failed-open results.
 
-Unavailability is broader than an Arcjet Cloud outage. `HasFailedOpen()` also
-covers an incomplete remote policy, a deadline or transport failure, a missing
-or malformed decision, and a local or server-returned rule error. A transport
-or remote-policy preparation failure may return both the fail-open decision and
-a non-nil `error`; use the error for observability and `HasFailedOpen()` for the
-security outcome. Programmer errors instead return the zero-value decision and
-a non-nil error and must always be handled.
+An incomplete remote policy or a missing or malformed required verdict also
+returns an error denial. Handle the returned error for transport and setup
+failures, and execute the action only when the decision allows it.
 
-`Guard()` bounds each call to the Decide service with a two second deadline
-when the context carries none, matching `Protect` and `GuardAction`. A deadline
-you set yourself is never replaced, whether it is shorter or longer. The bound
-covers the service call only: remote policy preparation applies its own two
-second fetch timeout, and local rule evaluation terminates on its own. Timing
-those out would fail the call open because the SDK was slow rather than because
-Arcjet was unreachable.
-
-An expiry is reported as the transport failure it is, on the fail-open path
-above: a usable `ALLOW` for which `HasFailedOpen()` is `true`, alongside a
-non-nil `*connect.Error` whose message is
-`deadline_exceeded: context deadline exceeded`.
+`Guard()` bounds the service call with a two-second deadline when the context
+carries none. Set a deadline on the context to control how long the RPC can
+run. An expired RPC returns `DENY` with reason `ERROR` and a non-nil
+`*connect.Error` reporting `deadline_exceeded: context deadline exceeded`.
 
 Test it with `connect.CodeOf(err) == connect.CodeDeadlineExceeded`, not with
 `errors.Is(err, context.DeadlineExceeded)`. Whether the error unwraps to that
@@ -1172,9 +1163,8 @@ entity types and offsets. The digest supports correlation; it is not
 anonymization and low-entropy values may still be guessable.
 
 Remote rule results are exposed through `decision.PolicyResults`, separately
-from positional SDK rule `decision.Results`. `Guard()` remains fail open when a
-remote policy is incomplete or unavailable; check `decision.HasFailedOpen()`
-when your application must fail closed.
+from positional SDK rule `decision.Results`. An incomplete or unavailable
+required remote policy blocks the action by default.
 
 A policy that uses a server-side detector reports it on the `GuardPolicyResult`
 with `Execution` set to `arcjet.GuardRuleExecutionServer`:
@@ -1462,37 +1452,14 @@ Guard distinguishes two kinds of out-of-band signal on a decision: **errors**
 degraded) and **warnings** (the decision was processed correctly but something
 should be fixed, e.g. an invalid metadata key that was stripped).
 
-`Guard` never returns the zero-value decision for runtime degradation. A
-transport failure fails open: you get a usable `ALLOW` decision carrying a
-synthetic errored result *and* a non-nil error. A caller that ignores the error
-still gets a decision where `HasFailedOpen()` reports `true`. (Programmer errors
-— a nil client, an invalid label, a rule that cannot be encoded — return the
-zero decision and an error instead; handle those via `err`.)
+On a transport failure, `Guard` returns `DENY` with reason `ERROR`, a
+synthetic errored result, and the RPC error. Invalid API usage can return the
+zero decision and an error, so handle `err` before acting on the decision.
+`HasFailedOpen()` remains available to recognize older fail-open decisions.
 
-#### `HasFailedOpen()` — gate a fail-closed policy
-
-`HasFailedOpen()` is `true` only when the conclusion is `ALLOW` *because* a rule
-or the decision could not be processed. For a sensitive operation, prefer
-[`GuardAction`](#agent-helpers), which wraps this exact check and fails closed
-by default. Reach for `HasFailedOpen()` directly when calling `Guard` outside
-that helper and you need the same fail-closed gate by hand:
-
-```go
-decision, err := guard.Guard(ctx, arcjet.GuardRequest{
-	Label: "tools.charge-card",
-	Rules: []arcjet.GuardRuleInput{userLimit.Key(userID, 1)},
-})
-if err != nil {
-	log.Printf("arcjet guard: %v", err) // observability; the decision is still usable
-}
-if decision.HasFailedOpen() {
-	// Evaluation was incomplete. For a sensitive operation, fail closed:
-	return fmt.Errorf("guard unavailable, refusing to proceed")
-}
-if decision.IsDenied() {
-	return fmt.Errorf("denied: %s", decision.Reason)
-}
-```
+`GuardAction` blocks on incomplete required checks by default. To continue on
+eligible availability failures, explicitly set `OnGuardErrorAllow` for the
+action. Service denials and known live-rule denials still block.
 
 #### `ErrorResults()` — inspect what errored
 
@@ -1725,7 +1692,7 @@ The SDK also drops keys once one request's metadata exceeds 768 KiB in total
 (`arcjet.MaxMetadataBytes`, keys plus JSON-encoded values, counted before
 compression). That ceiling sits well above anything the server would accept and
 exists only so oversized metadata cannot push a request past the 1 MiB protocol
-limit, where it would be rejected outright and fail open.
+limit, where it would be rejected.
 
 Metadata is untrusted and is not redacted — do not put secrets or PII in it.
 

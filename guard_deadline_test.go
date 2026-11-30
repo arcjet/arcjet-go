@@ -164,11 +164,11 @@ func TestGuardReturnsWhenTheServerHangs(t *testing.T) {
 	}
 	// Fail-open, as for any other transport failure: the caller gets a usable
 	// decision that still reports the degradation.
-	if !decision.IsAllowed() {
-		t.Error("expiry should fail open to a usable ALLOW")
+	if !decision.IsDenied() {
+		t.Error("expiry must deny")
 	}
-	if !decision.HasFailedOpen() {
-		t.Error("expiry should be visible via HasFailedOpen")
+	if decision.HasFailedOpen() {
+		t.Error("expiry must not fail open")
 	}
 }
 
