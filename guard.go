@@ -388,6 +388,8 @@ func (c *GuardClient) refreshAndRetry(
 
 func guardTransportFailure(err error, request *decidev2.GuardRequest) GuardDecision {
 	failure := guardErrorDecision("TRANSPORT_ERROR", err.Error())
+	// Only service and transport failures are eligible. Caller cancellation,
+	// authentication rejection, and quota rejection still block under an override.
 	code := connect.CodeOf(err)
 	if code == connect.CodeUnavailable || code == connect.CodeDeadlineExceeded ||
 		code == connect.CodeInternal || code == connect.CodeUnknown {

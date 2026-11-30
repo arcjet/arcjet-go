@@ -126,8 +126,7 @@ func TestGuardKeepsTheCallersDeadline(t *testing.T) {
 
 // A Decide service that accepts the connection and then stops responding
 // returns within the default rather than blocking forever, and reports the
-// expiry as the fail-open transport failure documented on Guard: a usable
-// ALLOW plus a connect error coded deadline_exceeded.
+// expiry as a DENY with ReasonError plus a Connect deadline_exceeded error.
 func TestGuardReturnsWhenTheServerHangs(t *testing.T) {
 	handler := &testGuardHandler{hangUntilDone: true}
 	client := newGuardTestClient(t, handler)
@@ -162,10 +161,9 @@ func TestGuardReturnsWhenTheServerHangs(t *testing.T) {
 	if got, want := err.Error(), "deadline_exceeded: context deadline exceeded"; got != want {
 		t.Errorf("err.Error() = %q, want %q", got, want)
 	}
-	// Fail-open, as for any other transport failure: the caller gets a usable
-	// decision that still reports the degradation.
-	if !decision.IsDenied() {
-		t.Error("expiry must deny")
+	// An expired decision still carries a denial alongside the RPC error.
+	if !decision.IsDenied() || decision.Reason != ReasonError {
+		t.Error("expiry must return a denial with ReasonError")
 	}
 	if decision.HasFailedOpen() {
 		t.Error("expiry must not fail open")

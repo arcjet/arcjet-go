@@ -523,13 +523,16 @@ func hasReturnedDenial(decision GuardDecision) bool {
 	return false
 }
 
+// guardLabelRejected signals that the supplied policy label was invalid.
+const guardLabelRejected = "AJ1023"
+
 func guardPolicyIncomplete(decision GuardDecision) bool {
 	if policy := decision.PolicyEvaluation; policy != nil &&
 		(policy.RefreshRequired || policy.Status == GuardPolicyStatusUnavailable || policy.Status == GuardPolicyStatusIncomplete) {
 		return true
 	}
 	for _, warning := range decision.Warnings {
-		if warning.Code == "AJ1023" {
+		if warning.Code == guardLabelRejected {
 			return true
 		}
 	}

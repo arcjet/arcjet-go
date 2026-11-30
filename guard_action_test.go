@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
+
 	decidev2 "github.com/arcjet/arcjet-go/internal/proto/decide/v2"
 )
 
@@ -128,6 +130,26 @@ func TestGuardActionDenyReturnsDeniedErrorRegardlessOfPosture(t *testing.T) {
 		if len(events) != 1 || events[0].GetMetadataJson()["outcome"] != `"denied"` || events[0].GetDecisionId() != "gdec_deny" {
 			t.Fatalf("posture %v: events = %v", posture, events)
 		}
+	}
+}
+
+func TestGuardActionOverrideStillBlocksRejectedRPCs(t *testing.T) {
+	for _, code := range []connect.Code{connect.CodeUnauthenticated, connect.CodeResourceExhausted, connect.CodeCanceled} {
+		t.Run(code.String(), func(t *testing.T) {
+			client := newGuardActionTestClient(t, &testGuardHandler{
+				errToReturn: connect.NewError(code, errors.New("rejected")),
+			})
+			_, err := GuardAction(t.Context(), client, GuardActionPolicy{
+				Action: "refund.issued", OnGuardError: OnGuardErrorAllow,
+			}, func(context.Context) (int, error) {
+				t.Error("action ran after a rejected RPC")
+				return 0, nil
+			})
+			var unavailable *GuardUnavailableError
+			if !errors.As(err, &unavailable) || connect.CodeOf(unavailable.Err) != code {
+				t.Fatalf("error = %v, want GuardUnavailableError wrapping %s", err, code)
+			}
+		})
 	}
 }
 

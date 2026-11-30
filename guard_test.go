@@ -1284,10 +1284,7 @@ func TestGuardSensitiveInfoRejectsConflictingAllowDeny(t *testing.T) {
 	}
 }
 
-// TestGuardTransportFailureFailsOpenDecision verifies the Option C contract: a
-// transport failure (runtime degradation) returns BOTH a non-nil error AND a
-// usable fail-open ALLOW decision carrying a synthetic TRANSPORT_ERROR result,
-// so a caller that ignores err still has HasFailedOpen() report true.
+// A live result must prove the verdict for the submitted rule.
 func TestGuardRequiresExplicitVerdictOfSubmittedRuleType(t *testing.T) {
 	limit, err := GuardTokenBucket(GuardTokenBucketOptions{Mode: ModeLive, RefillRate: 1, Interval: time.Minute, Capacity: 10})
 	if err != nil {
@@ -1336,6 +1333,7 @@ func TestGuardRequiresExplicitVerdictOfSubmittedRuleType(t *testing.T) {
 	}
 }
 
+// The transport error accompanies a synthetic denial.
 func TestGuardTransportFailureDenies(t *testing.T) {
 	client := newGuardTestClient(t, &testGuardHandler{
 		errToReturn: connect.NewError(connect.CodeUnavailable, errors.New("upstream down")),
