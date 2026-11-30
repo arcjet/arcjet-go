@@ -726,7 +726,11 @@ Card numbers come from Arcjet's card detection (`arcjet.DetectCardNumbers`), the
 same definition the bundled analyzer and the Arcjet server use, whatever
 recognizers are configured; a recognizer's or the model's card labels are
 ignored. An empty `Recognizers` slice disables the recognizers, not card
-detection or the model.
+detection or the model. If card detection fails, the deprecated
+`rampart.CreditCardRecognizer` finds card numbers instead. It misses some
+layouts card detection finds: a card it finds is denied, and when it denies
+nothing and card numbers would be denied, `Detect` returns the card detection
+error rather than a clean result.
 
 > **Performance:** inference runs on the request path. Cost scales with input
 > length: text is scanned in 480-character windows, and each window takes one
@@ -802,15 +806,18 @@ if err != nil {
 defer r.Close(ctx)
 
 redacted, unredact, err := r.Redact(ctx, "Contact me at test@example.com")
-if errors.Is(err, redact.ErrNotReversible) {
-	// redacted is still redacted; only unredact is nil.
-} else if err != nil {
+if err != nil && !errors.Is(err, redact.ErrNotReversible) {
 	log.Fatal(err)
 }
 // redacted == "Contact me at <Redacted email #0>"
 
-// ...send `redacted` to the model, then restore the originals in the reply:
-answer := unredact(modelResponse)
+// ...send `redacted` to the model, then restore the originals in the reply.
+// With redact.ErrNotReversible, `redacted` is still redacted but unredact is
+// nil, so the reply cannot be restored.
+answer := modelResponse
+if unredact != nil {
+	answer = unredact(modelResponse)
+}
 ```
 
 `redact.New` compiles the component once; reuse the `Redactor` across calls.

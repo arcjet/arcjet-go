@@ -45,7 +45,17 @@ func TestDetectFindsCardsWithTheRecognizerWhenCardDetectionFails(t *testing.T) {
 	if len(res.Denied) != 1 || text[res.Denied[0].Start:res.Denied[0].End] != "4111 1111 1111 1111" {
 		t.Fatalf("denied %+v, want the card", res.Denied)
 	}
-	clean, err := b.Detect(context.Background(), arcjet.SensitiveInfoBackendContext{}, "nothing here", deny, nil)
+	// Finding nothing without the card scan is not a clean result when cards
+	// would be denied, whether or not the text holds a card the recognizer
+	// misses (a number right before it, here).
+	for _, text := range []string{"nothing here", "card 12 5500 0000-0000 0004 77 ok"} {
+		if _, err := b.Detect(context.Background(), arcjet.SensitiveInfoBackendContext{}, text, deny, nil); err == nil {
+			t.Fatalf("Detect(%q) returned a clean result, want the card detection error", text)
+		}
+	}
+	// When cards are not denied, the result stands.
+	email := arcjet.SensitiveInfoEntities{Deny: true, Entities: []arcjet.EntityType{arcjet.SensitiveInfoEmail}}
+	clean, err := b.Detect(context.Background(), arcjet.SensitiveInfoBackendContext{}, "nothing here", email, nil)
 	if err != nil || len(clean.Denied) != 0 {
 		t.Fatalf("clean text: denied %+v, error %v", clean.Denied, err)
 	}

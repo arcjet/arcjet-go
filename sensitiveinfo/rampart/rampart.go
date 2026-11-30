@@ -206,9 +206,9 @@ func (b *backend) Detect(
 	recognizerSpans := RunRecognizers(value, b.recognizers)
 	cards, cardErr := detectCardNumbers(ctx, value)
 	if cardErr != nil {
-		// Without the card scan, cards would go unreported, so the deprecated
-		// recognizer finds them instead: never report a clean result for text
-		// that was not scanned for cards.
+		// Without the card scan, the deprecated recognizer finds what cards
+		// it can. It misses layouts Arcjet's card detection finds, so what it
+		// finds is denied but finding nothing proves nothing (below).
 		cards = cards[:0]
 		for _, span := range CreditCardRecognizer(value) {
 			cards = append(cards, arcjet.DetectedSensitiveInfoEntity{Start: span.Start, End: span.End, Type: span.Type})
@@ -243,6 +243,13 @@ func (b *backend) Detect(
 		} else {
 			result.Allowed = append(result.Allowed, entity)
 		}
+	}
+	// A failed card scan with nothing denied is not a clean result when
+	// cards would be denied: return the failure instead.
+	_, cardsListed := listed[arcjet.SensitiveInfoCreditCardNumber]
+	cardsDenied := cardsListed == entities.Deny
+	if cardErr != nil && len(result.Denied) == 0 && cardsDenied {
+		return arcjet.SensitiveInfoResult{}, cardErr
 	}
 	return result, nil
 }
