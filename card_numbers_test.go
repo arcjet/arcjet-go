@@ -80,3 +80,15 @@ func TestDetectCardNumbersUsesTheSharedDefinition(t *testing.T) {
 		})
 	}
 }
+
+func TestDetectCardNumbersReadsPastInvalidUTF8(t *testing.T) {
+	for _, text := range []string{"card a\xffb 4111111111111111", "\xff\xfe 4111111111111111", "card 4111111111111111 \xff"} {
+		cards, err := DetectCardNumbers(context.Background(), text)
+		if err != nil {
+			t.Fatalf("DetectCardNumbers(%q) error = %v", text, err)
+		}
+		if len(cards) != 1 || text[cards[0].Start:cards[0].End] != "4111111111111111" {
+			t.Errorf("DetectCardNumbers(%q) = %+v, want the card", text, cards)
+		}
+	}
+}

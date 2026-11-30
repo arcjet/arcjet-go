@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"sync"
+
+	"github.com/arcjet/arcjet-go/internal/utf8view"
 )
 
 // cardNumberEvaluator is the analyzer [DetectCardNumbers] runs. It compiles
@@ -39,13 +41,16 @@ func DetectCardNumbers(ctx context.Context, text string) (cards []DetectedSensit
 		}
 	}()
 
-	result := inst.DetectSensitiveInfo(ctx, text,
+	// Invalid UTF-8 is scanned through a valid view, so it neither cuts the
+	// scan short nor shifts the offsets reported into text.
+	view := utf8view.New(text)
+	result := inst.DetectSensitiveInfo(ctx, view.Text,
 		sensitiveInfoConfig(nil, []EntityType{SensitiveInfoCreditCardNumber}, false, 1))
 	for _, e := range detectedEntitiesFromWire(result.Denied) {
 		if e.IdentifiedType == SensitiveInfoCreditCardNumber {
 			cards = append(cards, DetectedSensitiveInfoEntity{
-				Start: int(e.Start),
-				End:   int(e.End),
+				Start: view.Original(int(e.Start)),
+				End:   view.Original(int(e.End)),
 				Type:  SensitiveInfoCreditCardNumber,
 			})
 		}

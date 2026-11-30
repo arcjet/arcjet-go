@@ -204,9 +204,20 @@ func (b *backend) Detect(
 		return arcjet.SensitiveInfoResult{}, err
 	}
 	recognizerSpans := RunRecognizers(value, b.recognizers)
-	// A card detection failure leaves the result incomplete. A denial found
-	// without it still stands; otherwise the failure is returned below.
-	cards, cardErr := arcjet.DetectCardNumbers(ctx, value)
+	cards, cardErr := detectCardNumbers(ctx, value)
+	if cardErr != nil {
+		// Without the card scan, cards would go unreported, so the deprecated
+		// recognizer finds them instead: never report a clean result for text
+		// that was not scanned for cards.
+		cards = cards[:0]
+		for _, span := range CreditCardRecognizer(value) {
+			cards = append(cards, arcjet.DetectedSensitiveInfoEntity{Start: span.Start, End: span.End, Type: span.Type})
+		}
+		if bctx.Log != nil {
+			bctx.Log.Warn("rampart: card detection failed, so card numbers were " +
+				"found with CreditCardRecognizer instead")
+		}
+	}
 	merged := mergeWithCards(cards, recognizerSpans, modelSpans)
 
 	listed := make(map[arcjet.EntityType]struct{}, len(entities.Entities))
@@ -233,17 +244,11 @@ func (b *backend) Detect(
 			result.Allowed = append(result.Allowed, entity)
 		}
 	}
-	if cardErr != nil {
-		if len(result.Denied) == 0 {
-			return arcjet.SensitiveInfoResult{}, cardErr
-		}
-		if bctx.Log != nil {
-			bctx.Log.Warn("rampart: card detection failed, so card numbers were " +
-				"not scanned; denying on the other findings")
-		}
-	}
 	return result, nil
 }
+
+// detectCardNumbers finds card numbers; a variable so tests can make it fail.
+var detectCardNumbers = arcjet.DetectCardNumbers
 
 // mergeWithCards combines the card numbers from [arcjet.DetectCardNumbers]
 // with the recognizer and model spans. Card numbers come from Arcjet's card

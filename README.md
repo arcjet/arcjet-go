@@ -802,8 +802,9 @@ if err != nil {
 defer r.Close(ctx)
 
 redacted, unredact, err := r.Redact(ctx, "Contact me at test@example.com")
-if err != nil {
-	// For example redact.ErrNotReversible; unredact is nil.
+if errors.Is(err, redact.ErrNotReversible) {
+	// redacted is still redacted; only unredact is nil.
+} else if err != nil {
 	log.Fatal(err)
 }
 // redacted == "Contact me at <Redacted email #0>"
@@ -817,9 +818,10 @@ Use `Options.Entities` to limit which entity types are redacted, and
 `Options.Detect` / `Options.Replace` to plug in custom detection and
 replacement logic. `redact.New` returns an error for an entity name that is
 not built in unless `Options.Detect` is set, and for a name that looks like a
-built-in one even when it is. `Redact` returns `redact.ErrNotReversible` when
-the text already contains a replacement it would produce, because `unredact`
-could not restore it reliably.
+built-in one even when it is. `Redact` returns `redact.ErrNotReversible`, with
+the redacted text and a nil `unredact`, when `unredact` could not restore the
+text reliably: the text already contains a replacement `Redact` would produce,
+or one replacement stands for different values.
 
 Each `Redact` call numbers its placeholders from `#0`, so two calls can produce
 the same placeholder for different values. Only use an `unredact` function on

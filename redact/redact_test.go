@@ -352,9 +352,13 @@ func TestRedactRejectsTextThatAlreadyHoldsAReplacement(t *testing.T) {
 	}
 	defer r.Close(ctx)
 
-	_, _, err = r.Redact(ctx, "They wrote <Redacted email #0> in the docs. Mine is quinn@example.com")
+	redacted, unredact, err := r.Redact(ctx, "They wrote <Redacted email #0> in the docs. Mine is quinn@example.com")
 	if !errors.Is(err, ErrNotReversible) {
 		t.Fatalf("Redact error = %v, want ErrNotReversible", err)
+	}
+	// The text is still redacted; only Unredact is withheld.
+	if redacted != "They wrote <Redacted email #0> in the docs. Mine is <Redacted email #0>" || unredact != nil {
+		t.Fatalf("redacted %q, unredact nil: %v", redacted, unredact == nil)
 	}
 }
 
@@ -399,8 +403,8 @@ func TestRedactRejectsOneReplacementForDifferentValues(t *testing.T) {
 	}
 	defer r.Close(ctx)
 
-	if _, _, err := r.Redact(ctx, "mail a@example.com and b@example.com"); !errors.Is(err, ErrNotReversible) {
-		t.Fatalf("Redact error = %v, want ErrNotReversible", err)
+	if redacted, _, err := r.Redact(ctx, "mail a@example.com and b@example.com"); !errors.Is(err, ErrNotReversible) || redacted != "mail [email] and [email]" {
+		t.Fatalf("Redact = %q, %v; want the redacted text and ErrNotReversible", redacted, err)
 	}
 
 	const same = "mail a@example.com and a@example.com"
@@ -512,5 +516,31 @@ func TestMatchesInsertedIsOneToOne(t *testing.T) {
 	}
 	if !matchesInserted(nil, nil) {
 		t.Fatal("no replacements were rejected")
+	}
+}
+
+func TestRedactInvalidUTF8KeepsDetectingAndKeepsItsBytes(t *testing.T) {
+	ctx := context.Background()
+	r, err := New(ctx, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close(ctx)
+
+	for _, input := range []string{
+		"a\xffb test@example.com 4111111111111111",
+		"test@example.com 4111111111111111 \xff",
+		"\xfe\xff test@example.com 4111111111111111 \xc3",
+	} {
+		redacted, unredact, err := r.Redact(ctx, input)
+		if err != nil {
+			t.Fatalf("Redact(%q) error = %v", input, err)
+		}
+		if strings.Contains(redacted, "test@example.com") || strings.Contains(redacted, "4111111111111111") {
+			t.Errorf("Redact(%q) = %q, left a value in clear", input, redacted)
+		}
+		if got := unredact(redacted); got != input {
+			t.Errorf("Unredact(Redact(%q)) = %q", input, got)
+		}
 	}
 }

@@ -35,7 +35,13 @@ func LookalikeBuiltin(name string, builtins []string) string {
 
 func normalize(value string) string {
 	var b strings.Builder
-	for _, r := range strings.ToLower(value) {
+	for _, r := range value {
+		// Full-width ASCII forms fold to ASCII, so a full-width name matches
+		// its ASCII form.
+		if r >= '\uFF01' && r <= '\uFF5E' {
+			r -= 0xFEE0
+		}
+		r = unicode.ToLower(r)
 		if unicode.IsLetter(r) || unicode.IsNumber(r) {
 			b.WriteRune(r)
 		}

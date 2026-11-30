@@ -24,6 +24,7 @@ import (
 
 	"github.com/arcjet/arcjet-go/internal/entityname"
 	wasmredact "github.com/arcjet/arcjet-go/internal/local/redact"
+	"github.com/arcjet/arcjet-go/internal/utf8view"
 )
 
 // ErrClosed is returned by Redact when the Redactor has been closed.
@@ -34,9 +35,14 @@ var ErrClosed = errors.New("arcjet/redact: redactor is closed")
 
 // ErrNotReversible is returned by Redact when Unredact could not restore the
 // text reliably: the text already contains a replacement Redact would produce,
-// or one replacement stands for different values. Use a Replace function whose
-// replacements are unique to each value and cannot already appear in the text.
-var ErrNotReversible = errors.New("the text already contains a replacement it would produce")
+// or one replacement stands for different values. Redact still returns the
+// redacted text, which holds no detected value; only Unredact is nil. Use a
+// Replace function whose replacements are unique to each value and cannot
+// already appear in the text.
+//
+// Deprecated: the redact package is no longer maintained and will not receive
+// fixes, including security fixes. It will be removed in a future release.
+var ErrNotReversible = errors.New("arcjet/redact: unredact could not restore the text reliably")
 
 // Standard sensitive-information entity names recognised by the component. Any
 // other string passed in Options.Entities or returned from Options.Detect is
@@ -208,6 +214,9 @@ func (r *Redactor) Close(ctx context.Context) error {
 // Redact returns candidate with every detected sensitive value replaced, along
 // with an Unredact function that restores the original values. When nothing is
 // detected, candidate is returned unchanged and Unredact is the identity.
+//
+// With [ErrNotReversible], redacted still holds the redacted text and
+// Unredact is nil: the text is redacted, but cannot be restored reliably.
 func (r *Redactor) Redact(ctx context.Context, candidate string) (redacted string, unredact Unredact, err error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -238,7 +247,20 @@ func (r *Redactor) Redact(ctx context.Context, candidate string) (redacted strin
 		SkipCustomDetect:  r.skipDetect,
 		SkipCustomRedact:  r.skipReplace,
 	}
-	redactions := inst.Redact(ctx, candidate, cfg)
+	// Invalid UTF-8 is redacted through a valid view, so it neither cuts
+	// detection short nor shifts the spans; each span is mapped back to the
+	// candidate and keeps the candidate's own bytes as its original.
+	view := utf8view.New(candidate)
+	redactions := inst.Redact(ctx, view.Text, cfg)
+	if view.Text != candidate {
+		for i := range redactions {
+			start := view.Original(int(redactions[i].Start))
+			end := view.Original(int(redactions[i].End))
+			redactions[i].Start = uint32(start)
+			redactions[i].End = uint32(end)
+			redactions[i].Original = candidate[start:end]
+		}
+	}
 
 	return apply(candidate, redactions)
 }
@@ -295,7 +317,7 @@ func apply(candidate string, redactions []wasmredact.RedactedSensitiveInfoEntity
 		}
 		if existing, ok := originals[e.Redacted]; ok {
 			if existing != e.Original {
-				return "", nil, fmt.Errorf("arcjet/redact: %w", ErrNotReversible)
+				return redacted, nil, ErrNotReversible
 			}
 			continue
 		}
@@ -308,7 +330,7 @@ func apply(candidate string, redactions []wasmredact.RedactedSensitiveInfoEntity
 	// replacements made here, where they were made. Text that already held one
 	// would be "restored" to something it never was.
 	if !matchesInserted(matcher.find(redacted), inserted) {
-		return "", nil, fmt.Errorf("arcjet/redact: %w", ErrNotReversible)
+		return redacted, nil, ErrNotReversible
 	}
 
 	unredact := func(input string) string {
