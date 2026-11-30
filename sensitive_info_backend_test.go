@@ -684,3 +684,51 @@ func TestProtectSensitiveInfoScanFailure(t *testing.T) {
 		})
 	}
 }
+
+// A sensitive-info failure is still listed when a later rule denies locally.
+func TestProtectSensitiveInfoScanFailureBeforeALocalDeny(t *testing.T) {
+	handler := &testDecideHandler{reportCh: make(chan struct{}, 1)}
+	path, h := decidev1alpha1connect.NewDecideServiceHandler(handler)
+	mux := http.NewServeMux()
+	mux.Handle(path, h)
+	client, err := NewClient(Config{
+		Key:        "ajkey_test",
+		BaseURL:    "http://arcjet.test",
+		HTTPClient: &http.Client{Transport: handlerTransport{handler: mux}},
+		Rules: []Rule{
+			SensitiveInfo(SensitiveInfoOptions{
+				Mode:    ModeDryRun,
+				Deny:    []EntityType{SensitiveInfoGivenName},
+				Backend: &mockBackend{err: errors.New("card detection failed on Sarah")},
+			}),
+			Filter(FilterOptions{Mode: ModeLive, Deny: []string{`http.host == "example.com"`}}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision, err := client.ProtectDetails(context.Background(),
+		ProtectDetails{IP: "203.0.113.10", Host: "example.com"}, WithSensitiveInfoValue("Sarah"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !decision.IsDenied() || decision.Reason.Type != ReasonFilter {
+		t.Fatalf("expected the filter's deny, got %#v", decision)
+	}
+	var failed bool
+	for _, result := range decision.Results {
+		if result.State == RuleStateDryRun && result.Conclusion == ConclusionError {
+			failed = true
+		}
+	}
+	if !failed {
+		t.Fatalf("expected the dry-run sensitive-info failure in the results, got %#v", decision.Results)
+	}
+	handler.waitReport(t)
+	handler.mu.Lock()
+	report := handler.reportSeen.String()
+	handler.mu.Unlock()
+	if strings.Contains(report, "Sarah") {
+		t.Fatal("the Report quotes the scanned value")
+	}
+}

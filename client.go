@@ -604,7 +604,9 @@ func (c *Client) ProtectDetails(ctx context.Context, details ProtectDetails, opt
 	local, failures := c.evaluateLocal(ctx, details, options, fingerprints, deferBotRules)
 	if local.liveDeny() {
 		c.reportLocal(ctx, details, rules, local.decision, metadataJSON, localWarnings)
-		return withProtectWarnings(decisionFromProto(local.decision), warnings), nil
+		// The Report carries the denying rule alone; the caller also sees any
+		// sensitive-info rule that failed before it.
+		return withProtectWarnings(withLocalFailures(decisionFromProto(local.decision), failures), warnings), nil
 	}
 
 	// c.characteristics is set once during NewClient / WithRule and never
