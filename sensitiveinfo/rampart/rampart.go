@@ -28,7 +28,6 @@ package rampart
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sort"
 	"unicode/utf8"
 
@@ -205,23 +204,13 @@ func (b *backend) Detect(
 		return arcjet.SensitiveInfoResult{}, err
 	}
 	recognizerSpans := RunRecognizers(value, b.recognizers)
-	cards, cardErr := detectCardNumbers(ctx, value)
-	if cardErr != nil {
-		// Without the card scan, the deprecated recognizer finds what cards
-		// it can. It misses layouts Arcjet's card detection finds, so what it
-		// finds is denied but finding nothing proves nothing (below).
-		cards = cards[:0]
-		for _, span := range CreditCardRecognizer(value) {
-			cards = append(cards, arcjet.DetectedSensitiveInfoEntity{Start: span.Start, End: span.End, Type: span.Type})
-		}
-		if bctx.Log != nil {
-			bctx.Log.Warn("rampart: card detection failed, so card numbers were " +
-				"found with CreditCardRecognizer instead")
-		}
+	// A card scan that fails returns its error: without it the result would
+	// be incomplete, so the failure is reported, never a clean result.
+	cards, err := detectCardNumbers(ctx, value)
+	if err != nil {
+		return arcjet.SensitiveInfoResult{}, err
 	}
-	// A fallback card is added but suppresses nothing: the recognizer is
-	// weaker than card detection, so it must not erase another finding.
-	merged := mergeCards(cards, cardErr == nil, recognizerSpans, modelSpans)
+	merged := mergeWithCards(cards, recognizerSpans, modelSpans)
 
 	listed := make(map[arcjet.EntityType]struct{}, len(entities.Entities))
 	for _, e := range entities.Entities {
@@ -247,23 +236,6 @@ func (b *backend) Detect(
 			result.Allowed = append(result.Allowed, entity)
 		}
 	}
-	// A failed card scan with nothing denied is not a clean result when
-	// cards would be denied: return the failure instead.
-	_, cardsListed := listed[arcjet.SensitiveInfoCreditCardNumber]
-	cardsDenied := cardsListed == entities.Deny
-	// Only a denial of a built-in or listed type counts: another can be
-	// dropped downstream.
-	enforced := false
-	for _, e := range result.Denied {
-		_, isListed := listed[e.Type]
-		if isListed || slices.Contains(Entities(), e.Type) {
-			enforced = true
-			break
-		}
-	}
-	if cardErr != nil && !enforced && cardsDenied {
-		return arcjet.SensitiveInfoResult{}, cardErr
-	}
 	return result, nil
 }
 
@@ -278,21 +250,11 @@ var detectCardNumbers = arcjet.DetectCardNumbers
 // a span that lies within a card names the same digits, so it is dropped.
 // Recognizers take precedence over the model on overlapping text.
 func mergeWithCards(cards []arcjet.DetectedSensitiveInfoEntity, recognizerSpans, modelSpans []DetectedSpan) []DetectedSpan {
-	return mergeCards(cards, true, recognizerSpans, modelSpans)
-}
-
-// mergeCards is [mergeWithCards]; with suppress false, the cards are added
-// but drop no span inside them, for cards from the weaker fallback
-// recognizer.
-func mergeCards(cards []arcjet.DetectedSensitiveInfoEntity, suppress bool, recognizerSpans, modelSpans []DetectedSpan) []DetectedSpan {
 	cardSpans := make([]DetectedSpan, 0, len(cards))
 	for _, c := range cards {
 		cardSpans = append(cardSpans, DetectedSpan{Start: c.Start, End: c.End, Type: c.Type})
 	}
 	withinCard := func(span DetectedSpan) bool {
-		if !suppress {
-			return false
-		}
 		for _, c := range cardSpans {
 			if c.Start <= span.Start && span.End <= c.End {
 				return true
