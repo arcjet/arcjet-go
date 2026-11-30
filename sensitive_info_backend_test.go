@@ -526,7 +526,7 @@ func TestGuardSensitiveInfoBackendIncompleteScan(t *testing.T) {
 		{name: "without denials"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			backend := &mockBackend{err: &SensitiveInfoIncompleteScanError{Denied: tt.denied, Err: errors.New("card detection failed")}}
+			backend := &mockBackend{err: &SensitiveInfoIncompleteScanError{Denied: tt.denied, Err: errors.New("card detection failed on Sarah")}}
 			rule, err := GuardSensitiveInfo(GuardSensitiveInfoOptions{
 				Mode:    ModeLive,
 				Deny:    []EntityType{SensitiveInfoGivenName},
@@ -555,6 +555,9 @@ func TestGuardSensitiveInfoBackendIncompleteScan(t *testing.T) {
 			if !tt.wantDeny {
 				if si.GetResultError() == nil {
 					t.Fatalf("expected resultError, got %#v", si)
+				}
+				if strings.Contains(si.GetResultError().GetMessage(), "Sarah") {
+					t.Fatal("resultError quotes the scanned value")
 				}
 				return
 			}
@@ -610,7 +613,9 @@ func TestRemotePolicySensitiveInfoIncompleteScan(t *testing.T) {
 // sent to Arcjet, so the server cannot cover for it. What the scan found is
 // denied; with nothing found, the decision fails open as an ERROR.
 func TestProtectSensitiveInfoScanFailure(t *testing.T) {
-	cause := errors.New("card detection failed")
+	// The backend's error quotes the scanned value, which must reach neither
+	// the decision nor the Report sent to Arcjet.
+	cause := errors.New("card detection failed on Sarah")
 	for _, tt := range []struct {
 		name        string
 		mode        Mode
@@ -624,9 +629,12 @@ func TestProtectSensitiveInfoScanFailure(t *testing.T) {
 		{name: "nothing known", mode: ModeLive, err: &SensitiveInfoIncompleteScanError{Err: cause}, wantErrored: true},
 		{name: "backend error", mode: ModeLive, err: cause, wantErrored: true},
 		{name: "dry run", mode: ModeDryRun, err: cause},
+		{name: "dry run known denial", mode: ModeDryRun, err: &SensitiveInfoIncompleteScanError{
+			Denied: []DetectedSensitiveInfoEntity{{Start: 0, End: 5, Type: SensitiveInfoGivenName}}, Err: cause,
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			handler := &testDecideHandler{decision: &decidev1.Decision{
+			handler := &testDecideHandler{reportCh: make(chan struct{}, 1), decision: &decidev1.Decision{
 				Id: "req_allow", Conclusion: decidev1.Conclusion_CONCLUSION_ALLOW,
 			}}
 			path, h := decidev1alpha1connect.NewDecideServiceHandler(handler)
@@ -659,8 +667,19 @@ func TestProtectSensitiveInfoScanFailure(t *testing.T) {
 			if !tt.wantDeny && len(decision.Results) == 0 {
 				t.Fatal("expected the failed rule in the results")
 			}
-			if strings.Contains(decision.Reason.Message, "Sarah") {
-				t.Fatal("the reason must not quote the scanned value")
+			for _, result := range append([]RuleResult{{Reason: decision.Reason}}, decision.Results...) {
+				if strings.Contains(result.Reason.Message, "Sarah") {
+					t.Fatalf("a reason quotes the scanned value: %q", result.Reason.Message)
+				}
+			}
+			if tt.wantDeny {
+				handler.waitReport(t)
+				handler.mu.Lock()
+				report := handler.reportSeen.String()
+				handler.mu.Unlock()
+				if strings.Contains(report, "Sarah") {
+					t.Fatal("the Report quotes the scanned value")
+				}
 			}
 		})
 	}

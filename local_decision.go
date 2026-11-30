@@ -271,13 +271,17 @@ func (e *localEvaluator) detectSensitiveInfo(ctx context.Context, opts Sensitive
 	}
 	outcome, err := e.scanSensitiveInfo(ctx, protectOpts.SensitiveInfoValue, opts.Allow, opts.Deny, opts.Backend, opts.ContextWindowSize)
 	if err != nil {
-		if len(outcome.Denied) == 0 {
+		// A dry-run rule enforces nothing, so its failure is reported like any
+		// other; only a live rule needs the known denials enforced.
+		if len(outcome.Denied) == 0 || normalizeMode(opts.Mode) != ModeLive {
 			return nil, err
 		}
 		// The scan failed part way: deny what it found, with the failure as
 		// the reason, so it is reported without letting a known denial through.
+		// The message is fixed: the decision is reported to Arcjet, and a
+		// backend's error can quote the scanned value.
 		reason := &decidev1.Reason{Reason: &decidev1.Reason_Error{
-			Error: &decidev1.ErrorReason{Message: err.Error()},
+			Error: &decidev1.ErrorReason{Message: sensitiveInfoFailureMessage},
 		}}
 		return localDeny("local_sensitive_info", opts.Mode, 0, reason), nil
 	}
@@ -292,6 +296,10 @@ func (e *localEvaluator) detectSensitiveInfo(ctx context.Context, opts Sensitive
 	}}
 	return localDeny("local_sensitive_info", opts.Mode, 0, reason), nil
 }
+
+// sensitiveInfoFailureMessage reports a failed sensitive-info scan. It is fixed
+// because a backend's error can quote the scanned value.
+const sensitiveInfoFailureMessage = "local sensitive info detection failed"
 
 // sensitiveInfoScanError is a SensitiveInfo rule that could not scan the value.
 // The value is never sent to Arcjet, so the server cannot detect what the
@@ -315,7 +323,7 @@ func (f *sensitiveInfoScanError) ruleResult() RuleResult {
 	return RuleResult{
 		State:      state,
 		Conclusion: ConclusionError,
-		Reason:     Reason{Type: ReasonError, Message: "local sensitive info detection failed"},
+		Reason:     Reason{Type: ReasonError, Message: sensitiveInfoFailureMessage},
 	}
 }
 

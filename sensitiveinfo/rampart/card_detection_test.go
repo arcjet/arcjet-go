@@ -3,6 +3,7 @@ package rampart
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	arcjet "github.com/arcjet/arcjet-go"
@@ -57,5 +58,36 @@ func TestDetectReturnsAFailedCardScanWithWhatElseIsDenied(t *testing.T) {
 		if len(incomplete.Denied) != wantDenied {
 			t.Errorf("Detect denying %s: %d denied, want %d", listed, len(incomplete.Denied), wantDenied)
 		}
+	}
+}
+
+// A model that fails does not discard the cards the card scan found.
+func TestDetectReturnsAFailedModelWithTheCardsFound(t *testing.T) {
+	saved := detectCardNumbers
+	detectCardNumbers = func(context.Context, string) ([]arcjet.DetectedSensitiveInfoEntity, error) {
+		return []arcjet.DetectedSensitiveInfoEntity{{Start: 5, End: 24, Type: arcjet.SensitiveInfoCreditCardNumber}}, nil
+	}
+	defer func() { detectCardNumbers = saved }()
+
+	b, err := New(Options{Recognizers: []Recognizer{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A cancelled context makes the model fail after its first window, so the
+	// text is long enough to need more than one.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	value := "card 4111 1111 1111 1111 " + strings.Repeat("filler ", 2000)
+	deny := arcjet.SensitiveInfoEntities{Deny: true, Entities: []arcjet.EntityType{arcjet.SensitiveInfoCreditCardNumber}}
+	_, err = b.Detect(ctx, arcjet.SensitiveInfoBackendContext{}, value, deny, nil)
+	incomplete, ok := errors.AsType[*arcjet.SensitiveInfoIncompleteScanError](err)
+	if !ok {
+		t.Fatalf("Detect returned %v, want an incomplete scan error", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("error does not wrap the model's error: %v", err)
+	}
+	if len(incomplete.Denied) != 1 || incomplete.Denied[0].Type != arcjet.SensitiveInfoCreditCardNumber {
+		t.Errorf("denied = %v, want the card", incomplete.Denied)
 	}
 }

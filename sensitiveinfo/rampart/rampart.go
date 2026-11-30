@@ -27,6 +27,7 @@ package rampart
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"unicode/utf8"
@@ -197,11 +198,11 @@ func (b *backend) Detect(
 		value = truncateChars(value, b.maxInputChars)
 	}
 
-	modelSpans, err := b.runner.run(ctx, value)
-	if err != nil {
-		// Context cancelled/expired mid-scan: surface the error (the SDK fails
-		// open) rather than return a result computed from a partial scan.
-		return arcjet.SensitiveInfoResult{}, err
+	// Each scanner runs whatever another returns, so one that fails cannot
+	// discard what the others found.
+	modelSpans, modelErr := b.runner.run(ctx, value)
+	if modelErr != nil {
+		modelSpans = nil
 	}
 	recognizerSpans := RunRecognizers(value, b.recognizers)
 	cards, cardErr := detectCardNumbers(ctx, value)
@@ -237,10 +238,17 @@ func (b *backend) Detect(
 	// Without the card scan the result is incomplete, so the failure is always
 	// reported, never a clean result. It carries what the rest of the scan
 	// denied, which the rule still enforces.
-	if cardErr != nil {
+	if modelErr != nil || cardErr != nil {
+		var failures []error
+		if modelErr != nil {
+			failures = append(failures, fmt.Errorf("model failed: %w", modelErr))
+		}
+		if cardErr != nil {
+			failures = append(failures, fmt.Errorf("card detection failed: %w", cardErr))
+		}
 		return arcjet.SensitiveInfoResult{}, &arcjet.SensitiveInfoIncompleteScanError{
 			Denied: result.Denied,
-			Err:    fmt.Errorf("card detection failed: %w", cardErr),
+			Err:    errors.Join(failures...),
 		}
 	}
 	return result, nil
