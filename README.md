@@ -728,9 +728,11 @@ recognizers are configured; a recognizer's or the model's card labels are
 ignored. An empty `Recognizers` slice disables the recognizers, not card
 detection or the model. If card detection fails, the deprecated
 `rampart.CreditCardRecognizer` finds card numbers instead. It misses some
-layouts card detection finds: a card it finds is denied, and when it denies
-nothing and card numbers would be denied, `Detect` returns the card detection
-error rather than a clean result.
+layouts card detection finds and reads some other numbers as cards, so its
+cards are added like any other finding, classified by the rule, and hide no
+other finding. When no denial of a built-in or listed type remains and card
+numbers would be denied, `Detect` returns the card detection error rather than
+a clean result.
 
 > **Performance:** inference runs on the request path. Cost scales with input
 > length: text is scanned in 480-character windows, and each window takes one
