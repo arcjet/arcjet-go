@@ -342,8 +342,8 @@ func TestPhoneRecognizer(t *testing.T) {
 }
 
 func TestDefaultRecognizersOrder(t *testing.T) {
-	if len(DefaultRecognizers) != 5 {
-		t.Fatalf("len(DefaultRecognizers) = %d, want 5", len(DefaultRecognizers))
+	if len(DefaultRecognizers) != 9 {
+		t.Fatalf("len(DefaultRecognizers) = %d, want 9", len(DefaultRecognizers))
 	}
 	// Verify the order matches Python's default_recognizers by probing each
 	// recognizer with an input only it should match.
@@ -356,6 +356,10 @@ func TestDefaultRecognizersOrder(t *testing.T) {
 		{"a@b.co", arcjet.SensitiveInfoEmail},
 		{"https://example.com", arcjet.SensitiveInfoURL},
 		{"::1", arcjet.SensitiveInfoIPAddress},
+		{"Bank account: 111222333444", arcjet.SensitiveInfoBankAccount},
+		{"Routing number: 120000003", arcjet.SensitiveInfoRoutingNumber},
+		{"Unit 51C", arcjet.SensitiveInfoSecondaryAddress},
+		{"Billing state: Oregon", arcjet.SensitiveInfoState},
 	}
 	for i, p := range probes {
 		got := DefaultRecognizers[i](p.value)
@@ -367,8 +371,42 @@ func TestDefaultRecognizersOrder(t *testing.T) {
 			t.Errorf("DefaultRecognizers[%d](%q) type = %q, want %q", i, p.value, got[0].Type, p.wantType)
 		}
 	}
-	if got := RunRecognizers("bank account 0123456789", DefaultRecognizers); len(got) != 0 {
-		t.Errorf("bank account matched a default recognizer: %+v", got)
+}
+
+func TestLabelledStructuredCandidates(t *testing.T) {
+	cases := []struct {
+		recognizer  Recognizer
+		value, want string
+	}{
+		{BankAccountRecognizer, "Bank account: 111222333444", "111222333444"},
+		{BankAccountRecognizer, "Account number: 222333444555", "222333444555"},
+		{RoutingNumberRecognizer, "Routing number: 120000003", "120000003"},
+		{RoutingNumberRecognizer, "ABA routing number: 310000004", "310000004"},
+		{SecondaryAddressRecognizer, "Billing address: Unit 51C", "Unit 51C"},
+		{SecondaryAddressRecognizer, "Delivery address: Apartment 27", "Apartment 27"},
+		{StateRecognizer, "Billing state: Oregon in a form", "Oregon"},
+		{StateRecognizer, "Home state: New Jersey in a form", "New Jersey"},
+	}
+	for _, tc := range cases {
+		spans := tc.recognizer(tc.value)
+		if len(spans) != 1 || tc.value[spans[0].Start:spans[0].End] != tc.want {
+			t.Errorf("%q: got %+v, want %q", tc.value, spans, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		recognizer Recognizer
+		value      string
+	}{
+		{RoutingNumberRecognizer, "Routing number: 000000000"},
+		{RoutingNumberRecognizer, "Routing number: 120000004"},
+		{SecondaryAddressRecognizer, "Mailing address: no unit"},
+		{SecondaryAddressRecognizer, "Suite unknown"},
+		{StateRecognizer, "Mailing state: unknown"},
+		{BankAccountRecognizer, "Bank account: none"},
+	} {
+		if got := tc.recognizer(tc.value); len(got) != 0 {
+			t.Errorf("%q: unexpected %+v", tc.value, got)
+		}
 	}
 }
 
