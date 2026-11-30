@@ -423,9 +423,13 @@ func SensitiveInfo(opts SensitiveInfoOptions) Rule {
 				return nil, err
 			}
 			if err := validateSensitiveInfoEntities(opts.Allow, opts.Deny, opts.Backend, evaluator.hasCustomDetect()); err != nil {
-				return nil, err
+				return nil, &sensitiveInfoScanError{mode: opts.Mode, err: err}
 			}
-			return evaluator.detectSensitiveInfo(ctx, opts, details, options)
+			decision, err := evaluator.detectSensitiveInfo(ctx, opts, details, options)
+			if err != nil {
+				return nil, &sensitiveInfoScanError{mode: opts.Mode, err: err}
+			}
+			return decision, nil
 		},
 		kind: localKindSensitiveInfo,
 		id: hashKey(
@@ -446,7 +450,7 @@ func validateSensitiveInfoOptions(opts SensitiveInfoOptions) error {
 	if len(opts.Allow) > 0 && len(opts.Deny) > 0 {
 		return fmt.Errorf("arcjet: sensitive info: %w", ErrAllowDenyConflict)
 	}
-	return nil
+	return validateSensitiveInfoLookalikes(opts.Allow, opts.Deny)
 }
 
 // PromptInjectionOptions configures prompt injection detection.

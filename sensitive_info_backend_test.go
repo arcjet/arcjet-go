@@ -605,3 +605,63 @@ func TestRemotePolicySensitiveInfoIncompleteScan(t *testing.T) {
 		})
 	}
 }
+
+// A failed local scan is never a clean allow from Protect: the value is not
+// sent to Arcjet, so the server cannot cover for it. What the scan found is
+// denied; with nothing found, the decision fails open as an ERROR.
+func TestProtectSensitiveInfoScanFailure(t *testing.T) {
+	cause := errors.New("card detection failed")
+	for _, tt := range []struct {
+		name        string
+		mode        Mode
+		err         error
+		wantDeny    bool
+		wantErrored bool
+	}{
+		{name: "known denial", mode: ModeLive, err: &SensitiveInfoIncompleteScanError{
+			Denied: []DetectedSensitiveInfoEntity{{Start: 0, End: 5, Type: SensitiveInfoGivenName}}, Err: cause,
+		}, wantDeny: true},
+		{name: "nothing known", mode: ModeLive, err: &SensitiveInfoIncompleteScanError{Err: cause}, wantErrored: true},
+		{name: "backend error", mode: ModeLive, err: cause, wantErrored: true},
+		{name: "dry run", mode: ModeDryRun, err: cause},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := &testDecideHandler{decision: &decidev1.Decision{
+				Id: "req_allow", Conclusion: decidev1.Conclusion_CONCLUSION_ALLOW,
+			}}
+			path, h := decidev1alpha1connect.NewDecideServiceHandler(handler)
+			mux := http.NewServeMux()
+			mux.Handle(path, h)
+			client, err := NewClient(Config{
+				Key:        "ajkey_test",
+				BaseURL:    "http://arcjet.test",
+				HTTPClient: &http.Client{Transport: handlerTransport{handler: mux}},
+				Rules: []Rule{SensitiveInfo(SensitiveInfoOptions{
+					Mode:    tt.mode,
+					Deny:    []EntityType{SensitiveInfoGivenName},
+					Backend: &mockBackend{err: tt.err},
+				})},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			decision, err := client.ProtectDetails(context.Background(),
+				ProtectDetails{IP: "203.0.113.10"}, WithSensitiveInfoValue("Sarah"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if decision.IsDenied() != tt.wantDeny {
+				t.Fatalf("IsDenied = %v, want %v (%#v)", decision.IsDenied(), tt.wantDeny, decision)
+			}
+			if !tt.wantDeny && decision.IsErrored() != tt.wantErrored {
+				t.Fatalf("IsErrored = %v, want %v (%#v)", decision.IsErrored(), tt.wantErrored, decision)
+			}
+			if !tt.wantDeny && len(decision.Results) == 0 {
+				t.Fatal("expected the failed rule in the results")
+			}
+			if strings.Contains(decision.Reason.Message, "Sarah") {
+				t.Fatal("the reason must not quote the scanned value")
+			}
+		})
+	}
+}

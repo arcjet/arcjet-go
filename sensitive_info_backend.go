@@ -67,6 +67,10 @@ type SensitiveInfoResult struct {
 // rule and the Guard sensitive-info rule still deny them, the former with the
 // error as the reason; with none, the error is handled like any other backend
 // error.
+//
+// A [SensitiveInfo] rule that fails to scan, for any reason, never yields a
+// clean allow from [Client.Protect]: the value is not sent to Arcjet, so the
+// decision fails open as ERROR and [Decision.IsErrored] reports it.
 type SensitiveInfoIncompleteScanError struct {
 	// Denied holds the entities denied by the part of the scan that completed.
 	Denied []DetectedSensitiveInfoEntity
@@ -183,16 +187,8 @@ var nativeSensitiveInfoTypes = map[EntityType]struct{}{
 // [SensitiveInfoBackendEntitySupporter]; otherwise the backend is trusted.
 // Without either, only the bundled analyzer's native types are allowed.
 func validateSensitiveInfoEntities(allow, deny []EntityType, backend SensitiveInfoBackend, hasDetect bool) error {
-	// A name that looks like a built-in type is almost always a typo for it,
-	// and a custom Detect or a backend would never report it.
-	for _, list := range [][]EntityType{allow, deny} {
-		for _, t := range list {
-			if meant := entityname.LookalikeBuiltin(string(t), builtinEntityNames); meant != "" {
-				return fmt.Errorf("arcjet: sensitive info: %w: %q looks like the built-in "+
-					"type %q; use %q, or give a custom type a name that is not close to a built-in one",
-					ErrUnsupportedEntityType, string(t), meant, meant)
-			}
-		}
+	if err := validateSensitiveInfoLookalikes(allow, deny); err != nil {
+		return err
 	}
 
 	if hasDetect {
@@ -218,6 +214,23 @@ func validateSensitiveInfoEntities(allow, deny []EntityType, backend SensitiveIn
 			return fmt.Errorf("arcjet: sensitive info: %w: %q requires a backend "+
 				"(github.com/arcjet/arcjet-go/sensitiveinfo/rampart) or a custom Detect",
 				ErrUnsupportedEntityType, string(t))
+		}
+	}
+	return nil
+}
+
+// validateSensitiveInfoLookalikes rejects a listed name that looks like a
+// built-in type: it is almost always a typo for it, and a custom Detect or a
+// backend would never report it. It depends on neither, so rules run it when
+// they are built.
+func validateSensitiveInfoLookalikes(allow, deny []EntityType) error {
+	for _, list := range [][]EntityType{allow, deny} {
+		for _, t := range list {
+			if meant := entityname.LookalikeBuiltin(string(t), builtinEntityNames); meant != "" {
+				return fmt.Errorf("arcjet: sensitive info: %w: %q looks like the built-in "+
+					"type %q; use %q, or give a custom type a name that is not close to a built-in one",
+					ErrUnsupportedEntityType, string(t), meant, meant)
+			}
 		}
 	}
 	return nil

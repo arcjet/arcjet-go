@@ -293,6 +293,48 @@ func (e *localEvaluator) detectSensitiveInfo(ctx context.Context, opts Sensitive
 	return localDeny("local_sensitive_info", opts.Mode, 0, reason), nil
 }
 
+// sensitiveInfoScanError is a SensitiveInfo rule that could not scan the value.
+// The value is never sent to Arcjet, so the server cannot detect what the
+// local scan missed; Protect still fails open, but reports the failure on the
+// decision rather than return a clean allow.
+type sensitiveInfoScanError struct {
+	mode Mode
+	err  error
+}
+
+func (f *sensitiveInfoScanError) Error() string { return f.err.Error() }
+func (f *sensitiveInfoScanError) Unwrap() error { return f.err }
+
+// ruleResult is the ERROR result reported for the failed rule. The message is
+// fixed: a backend's error can quote the scanned value.
+func (f *sensitiveInfoScanError) ruleResult() RuleResult {
+	state := RuleStateRun
+	if normalizeMode(f.mode) != ModeLive {
+		state = RuleStateDryRun
+	}
+	return RuleResult{
+		State:      state,
+		Conclusion: ConclusionError,
+		Reason:     Reason{Type: ReasonError, Message: "local sensitive info detection failed"},
+	}
+}
+
+// withLocalFailures reports local sensitive-info failures on a decision. A
+// live failure turns an ALLOW into an ERROR, which [Decision.IsAllowed] still
+// treats as allowed, so the caller sees [Decision.IsErrored] instead of a clean
+// allow. A dry-run failure is only listed in the results.
+func withLocalFailures(d Decision, failures []*sensitiveInfoScanError) Decision {
+	for _, f := range failures {
+		result := f.ruleResult()
+		d.Results = append(d.Results, result)
+		if result.State == RuleStateRun && d.Conclusion == ConclusionAllow {
+			d.Conclusion = ConclusionError
+			d.Reason = result.Reason
+		}
+	}
+	return d
+}
+
 // detectedEntity is the backend-agnostic shape of one identified entity, used
 // so the WASM analyzer and a pluggable [SensitiveInfoBackend] feed a common
 // downstream path.
@@ -343,8 +385,7 @@ func scanSensitiveInfoBackend(ctx context.Context, text string, allow, deny []En
 	if err != nil {
 		// A scan that failed part way still reports what it denied, alongside
 		// the error, so callers can deny those as well as report the failure.
-		var incomplete *SensitiveInfoIncompleteScanError
-		if errors.As(err, &incomplete) && incomplete != nil {
+		if incomplete, ok := errors.AsType[*SensitiveInfoIncompleteScanError](err); ok && incomplete != nil {
 			return sensitiveInfoOutcome{
 				Denied:    detectedEntitiesFromBackend(incomplete.Denied),
 				ElapsedMs: safeUint64FromInt64(time.Since(start).Milliseconds()),

@@ -728,8 +728,9 @@ recognizers are configured; a recognizer's or the model's card labels are
 ignored. An empty `Recognizers` slice disables the recognizers, not card
 detection or the model. If card detection fails, `Detect` returns a
 `*arcjet.SensitiveInfoIncompleteScanError` carrying what the rest of the scan
-denied. The rule still denies those, with the error as the reason; with
-nothing denied, the error is handled like any other backend error.
+denied. The rule still denies those, with the error as the reason. With
+nothing denied, `Protect` fails open with an `ERROR` decision, so
+`Decision.IsErrored` reports the failure rather than a clean allow.
 
 > **Performance:** inference runs on the request path. Cost scales with input
 > length: text is scanned in 480-character windows, and each window takes one
