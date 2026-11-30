@@ -470,3 +470,138 @@ func TestGuardSensitiveInfoBackendLimit(t *testing.T) {
 		})
 	}
 }
+
+// A scan that failed part way still denies what it found, with the failure as
+// the reason; one that found nothing returns the error as before.
+func TestSensitiveInfoBackendIncompleteScan(t *testing.T) {
+	cause := errors.New("card detection failed")
+	for _, tt := range []struct {
+		name     string
+		denied   []DetectedSensitiveInfoEntity
+		wantDeny bool
+	}{
+		{name: "with denials", denied: []DetectedSensitiveInfoEntity{{Start: 0, End: 5, Type: SensitiveInfoGivenName}}, wantDeny: true},
+		{name: "without denials"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			backend := &mockBackend{err: &SensitiveInfoIncompleteScanError{Denied: tt.denied, Err: cause}}
+			rule := SensitiveInfo(SensitiveInfoOptions{
+				Mode:    ModeLive,
+				Deny:    []EntityType{SensitiveInfoGivenName},
+				Backend: backend,
+			})
+			eval := newLazyLocalEvaluator(nil)
+			defer eval.close(context.Background())
+
+			decision, err := rule.evaluateLocal(context.Background(), ProtectDetails{},
+				ProtectOptions{SensitiveInfoValue: "Sarah"}, eval)
+			if !tt.wantDeny {
+				if !errors.Is(err, cause) {
+					t.Fatalf("want the scan error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if decision == nil || !decision.liveDeny() {
+				t.Fatalf("expected live deny, got %#v", decision)
+			}
+			if decision.decision.GetReason().GetError() == nil {
+				t.Fatalf("expected an error reason, got %#v", decision.decision.GetReason())
+			}
+		})
+	}
+}
+
+// The Guard sensitive-info rule sends a computed DENY for what an incomplete
+// scan found, and a resultError when it found nothing.
+func TestGuardSensitiveInfoBackendIncompleteScan(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		denied   []DetectedSensitiveInfoEntity
+		wantDeny bool
+	}{
+		{name: "with denials", denied: []DetectedSensitiveInfoEntity{{Start: 0, End: 5, Type: SensitiveInfoGivenName}}, wantDeny: true},
+		{name: "without denials"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			backend := &mockBackend{err: &SensitiveInfoIncompleteScanError{Denied: tt.denied, Err: errors.New("card detection failed")}}
+			rule, err := GuardSensitiveInfo(GuardSensitiveInfoOptions{
+				Mode:    ModeLive,
+				Deny:    []EntityType{SensitiveInfoGivenName},
+				Backend: backend,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler := &testGuardHandler{resp: &decidev2.GuardResponse{
+				Decision: &decidev2.GuardDecision{Id: "gdec_incomplete", Conclusion: decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW},
+			}}
+			client := newGuardTestClient(t, handler)
+			client.local.log = slog.New(slog.DiscardHandler)
+
+			if _, err := client.Guard(context.Background(), GuardRequest{
+				Label: "tools.incomplete",
+				Rules: []GuardRuleInput{rule.Text("Sarah")},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			subs := handler.seen.GetRuleSubmissions()
+			if len(subs) != 1 {
+				t.Fatalf("submissions = %d, want 1", len(subs))
+			}
+			si := subs[0].GetRule().GetLocalSensitiveInfo()
+			if !tt.wantDeny {
+				if si.GetResultError() == nil {
+					t.Fatalf("expected resultError, got %#v", si)
+				}
+				return
+			}
+			computed := si.GetResultComputed()
+			if computed == nil || computed.GetConclusion() != decidev2.GuardConclusion_GUARD_CONCLUSION_DENY {
+				t.Fatalf("expected a computed DENY, got %#v", si)
+			}
+		})
+	}
+}
+
+// A remote policy's local sensitive-info result denies what an incomplete scan
+// found, and is an error when it found nothing it recognizes.
+func TestRemotePolicySensitiveInfoIncompleteScan(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		denied   []DetectedSensitiveInfoEntity
+		wantDeny bool
+	}{
+		{name: "with denials", denied: []DetectedSensitiveInfoEntity{{Start: 0, End: 5, Type: SensitiveInfoGivenName}}, wantDeny: true},
+		{name: "unrecognized denials", denied: []DetectedSensitiveInfoEntity{{Start: 0, End: 5, Type: "BOGUS"}}},
+		{name: "without denials"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			eval := newLazyLocalEvaluator(nil)
+			eval.log = slog.New(slog.DiscardHandler)
+			defer eval.close(context.Background())
+			backend := &mockBackend{err: &SensitiveInfoIncompleteScanError{Denied: tt.denied, Err: errors.New("card detection failed")}}
+			r := newRemotePolicyRuntime(nil, "", "", eval, backend)
+			rule := &decidev2.GuardLocalSensitiveInfoRule{
+				RuleId:    "r1",
+				InputName: "text",
+				EntityFilter: &decidev2.GuardLocalSensitiveInfoRule_EntitiesDeny{
+					EntitiesDeny: &decidev2.EntityList{Entities: []string{string(SensitiveInfoGivenName)}},
+				},
+			}
+			result := r.localResult(context.Background(), &decidev2.GuardLocalPolicyProjection{PolicyId: "p1"}, rule, "Sarah")
+			if !tt.wantDeny {
+				if result.GetError() == nil {
+					t.Fatalf("expected an error result, got %#v", result)
+				}
+				return
+			}
+			si := result.GetLocalSensitiveInfo()
+			if si == nil || si.GetConclusion() != decidev2.GuardConclusion_GUARD_CONCLUSION_DENY {
+				t.Fatalf("expected a DENY, got %#v", result)
+			}
+		})
+	}
+}

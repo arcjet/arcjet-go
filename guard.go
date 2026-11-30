@@ -1134,6 +1134,12 @@ func (r *GuardSensitiveInfoRule) Text(text string) GuardRuleInput {
 			return r.base.submission(map[string]any{"localSensitiveInfo": payload}), nil
 		}
 		outcome, err := eval.scanSensitiveInfo(ctx, text, allow, deny, backend, 0)
+		if err != nil && len(outcome.Denied) > 0 {
+			// The scan failed part way: deny what it found and log the
+			// failure, rather than report an error the server fails open on.
+			eval.logger().Warn("arcjet: sensitive info scan incomplete; denying what it found")
+			err = nil
+		}
 		if err != nil {
 			payload["resultError"] = map[string]any{"message": err.Error(), "code": "AJ1200"}
 			// Fail open: the scan error is reported to Arcjet via resultError in

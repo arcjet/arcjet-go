@@ -204,11 +204,9 @@ func (b *backend) Detect(
 		return arcjet.SensitiveInfoResult{}, err
 	}
 	recognizerSpans := RunRecognizers(value, b.recognizers)
-	// A card scan that fails returns its error: without it the result would
-	// be incomplete, so the failure is reported, never a clean result.
-	cards, err := detectCardNumbers(ctx, value)
-	if err != nil {
-		return arcjet.SensitiveInfoResult{}, err
+	cards, cardErr := detectCardNumbers(ctx, value)
+	if cardErr != nil {
+		cards = nil
 	}
 	merged := mergeWithCards(cards, recognizerSpans, modelSpans)
 
@@ -234,6 +232,15 @@ func (b *backend) Detect(
 			result.Denied = append(result.Denied, entity)
 		} else {
 			result.Allowed = append(result.Allowed, entity)
+		}
+	}
+	// Without the card scan the result is incomplete, so the failure is always
+	// reported, never a clean result. It carries what the rest of the scan
+	// denied, which the rule still enforces.
+	if cardErr != nil {
+		return arcjet.SensitiveInfoResult{}, &arcjet.SensitiveInfoIncompleteScanError{
+			Denied: result.Denied,
+			Err:    fmt.Errorf("card detection failed: %w", cardErr),
 		}
 	}
 	return result, nil

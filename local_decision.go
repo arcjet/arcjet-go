@@ -2,6 +2,7 @@ package arcjet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -270,7 +271,15 @@ func (e *localEvaluator) detectSensitiveInfo(ctx context.Context, opts Sensitive
 	}
 	outcome, err := e.scanSensitiveInfo(ctx, protectOpts.SensitiveInfoValue, opts.Allow, opts.Deny, opts.Backend, opts.ContextWindowSize)
 	if err != nil {
-		return nil, err
+		if len(outcome.Denied) == 0 {
+			return nil, err
+		}
+		// The scan failed part way: deny what it found, with the failure as
+		// the reason, so it is reported without letting a known denial through.
+		reason := &decidev1.Reason{Reason: &decidev1.Reason_Error{
+			Error: &decidev1.ErrorReason{Message: err.Error()},
+		}}
+		return localDeny("local_sensitive_info", opts.Mode, 0, reason), nil
 	}
 	if len(outcome.Denied) == 0 {
 		return nil, nil
@@ -332,6 +341,15 @@ func scanSensitiveInfoBackend(ctx context.Context, text string, allow, deny []En
 	}
 	result, err := backend.Detect(ctx, backendContext(), text, backendEntities(allow, deny), opts)
 	if err != nil {
+		// A scan that failed part way still reports what it denied, alongside
+		// the error, so callers can deny those as well as report the failure.
+		var incomplete *SensitiveInfoIncompleteScanError
+		if errors.As(err, &incomplete) && incomplete != nil {
+			return sensitiveInfoOutcome{
+				Denied:    detectedEntitiesFromBackend(incomplete.Denied),
+				ElapsedMs: safeUint64FromInt64(time.Since(start).Milliseconds()),
+			}, err
+		}
 		return sensitiveInfoOutcome{}, err
 	}
 	return sensitiveInfoOutcome{

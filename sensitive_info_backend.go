@@ -60,6 +60,31 @@ type SensitiveInfoResult struct {
 	Denied  []DetectedSensitiveInfoEntity
 }
 
+// SensitiveInfoIncompleteScanError is returned by a [SensitiveInfoBackend] when
+// part of its scan failed, carrying what it denied from the rest.
+//
+// The failure is always reported. With entities in Denied, the [SensitiveInfo]
+// rule and the Guard sensitive-info rule still deny them, the former with the
+// error as the reason; with none, the error is handled like any other backend
+// error.
+type SensitiveInfoIncompleteScanError struct {
+	// Denied holds the entities denied by the part of the scan that completed.
+	Denied []DetectedSensitiveInfoEntity
+	// Err is the failure that left the scan incomplete.
+	Err error
+}
+
+// Error implements error.
+func (e *SensitiveInfoIncompleteScanError) Error() string {
+	if e.Err == nil {
+		return "sensitive info scan incomplete"
+	}
+	return "sensitive info scan incomplete: " + e.Err.Error()
+}
+
+// Unwrap returns the failure that left the scan incomplete.
+func (e *SensitiveInfoIncompleteScanError) Unwrap() error { return e.Err }
+
 // SensitiveInfoBackendContext carries per-call context to a backend.
 type SensitiveInfoBackendContext struct {
 	// Log is a logger the backend may use for diagnostics (for example when it

@@ -726,8 +726,10 @@ Card numbers come from Arcjet's card detection (`arcjet.DetectCardNumbers`), the
 same definition the bundled analyzer and the Arcjet server use, whatever
 recognizers are configured; a recognizer's or the model's card labels are
 ignored. An empty `Recognizers` slice disables the recognizers, not card
-detection or the model. If card detection fails, `Detect` returns the error
-rather than a partial or clean result.
+detection or the model. If card detection fails, `Detect` returns a
+`*arcjet.SensitiveInfoIncompleteScanError` carrying what the rest of the scan
+denied. The rule still denies those, with the error as the reason; with
+nothing denied, the error is handled like any other backend error.
 
 > **Performance:** inference runs on the request path. Cost scales with input
 > length: text is scanned in 480-character windows, and each window takes one

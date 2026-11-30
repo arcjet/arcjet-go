@@ -25,10 +25,11 @@ func TestDetectFindsCardsAroundInvalidUTF8(t *testing.T) {
 	}
 }
 
-func TestDetectReturnsAFailedCardScanWhateverElseIsFound(t *testing.T) {
+func TestDetectReturnsAFailedCardScanWithWhatElseIsDenied(t *testing.T) {
 	saved := detectCardNumbers
+	cause := errors.New("card detection failed")
 	detectCardNumbers = func(context.Context, string) ([]arcjet.DetectedSensitiveInfoEntity, error) {
-		return nil, errors.New("card detection failed")
+		return nil, cause
 	}
 	defer func() { detectCardNumbers = saved }()
 
@@ -39,14 +40,22 @@ func TestDetectReturnsAFailedCardScanWhateverElseIsFound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, listed := range []arcjet.EntityType{
-		arcjet.SensitiveInfoCreditCardNumber,
-		arcjet.SensitiveInfoSurname,
-		arcjet.SensitiveInfoEmail,
+	for listed, wantDenied := range map[arcjet.EntityType]int{
+		arcjet.SensitiveInfoCreditCardNumber: 0,
+		arcjet.SensitiveInfoSurname:          1,
+		arcjet.SensitiveInfoEmail:            0,
 	} {
 		deny := arcjet.SensitiveInfoEntities{Deny: true, Entities: []arcjet.EntityType{listed}}
-		if _, err := b.Detect(context.Background(), arcjet.SensitiveInfoBackendContext{}, "Hello Rivera", deny, nil); err == nil {
-			t.Fatalf("Detect denying %s returned a result, want the card detection error", listed)
+		_, err := b.Detect(context.Background(), arcjet.SensitiveInfoBackendContext{}, "Hello Rivera", deny, nil)
+		var incomplete *arcjet.SensitiveInfoIncompleteScanError
+		if !errors.As(err, &incomplete) {
+			t.Fatalf("Detect denying %s returned %v, want an incomplete scan error", listed, err)
+		}
+		if !errors.Is(err, cause) {
+			t.Errorf("Detect denying %s: error does not wrap the card detection error", listed)
+		}
+		if len(incomplete.Denied) != wantDenied {
+			t.Errorf("Detect denying %s: %d denied, want %d", listed, len(incomplete.Denied), wantDenied)
 		}
 	}
 }
