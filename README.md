@@ -775,6 +775,12 @@ addresses and credit card numbers. It scans at most
 scanning it, as described above for `MaxInputChars`. Each byte that is not valid
 UTF-8 counts as one character.
 
+A bundled scan stops when the call's context ends: at the caller's deadline or
+cancellation, or at Protect's default deadline when the context has none (two
+seconds, or four with an email rule). The rules deny a scan that stops before it finishes, as they deny text
+over the limit, so text that takes too long to scan is not let through. With
+`SensitiveInfo`, the error reason names the context error.
+
 See the [module README](./sensitiveinfo/rampart/README.md) for the full entity
 list and details.
 

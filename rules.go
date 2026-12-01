@@ -417,6 +417,11 @@ type SensitiveInfoOptions struct {
 // Set [SensitiveInfoOptions.Backend] to the on-device Rampart backend
 // (github.com/arcjet/arcjet-go/sensitiveinfo/rampart). Detection runs
 // in-process – the text never leaves the SDK.
+//
+// A scan that the Protect call's context stops before it finishes is denied,
+// with an error reason naming the context error, rather than skipped: the
+// text never reaches Arcjet, so a skipped rule would let it through
+// unchecked. In DRY_RUN mode the rule logs a warning and doesn't deny.
 func SensitiveInfo(opts SensitiveInfoOptions) Rule {
 	return ruleFunc{
 		build: func() (map[string]any, error) {

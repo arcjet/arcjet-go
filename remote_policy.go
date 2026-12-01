@@ -381,7 +381,7 @@ func (r *remotePolicyRuntime) localResult(ctx context.Context, policy *decidev2.
 	// The attestation is a DENY with nothing detected: it reports no detection
 	// that never happened, and the server enforces it as a local denial when
 	// the rule is live.
-	if _, over := checkSensitiveInfoLimit(r.local.logger(), r.backend, text); over {
+	unscannedDenial := func() *decidev2.GuardLocalPolicyResult {
 		elapsed := uint64(0)
 		result.DurationMs = &elapsed
 		result.Result = &decidev2.GuardLocalPolicyResult_LocalSensitiveInfo{LocalSensitiveInfo: &decidev2.ResultLocalSensitiveInfo{
@@ -392,7 +392,18 @@ func (r *remotePolicyRuntime) localResult(ctx context.Context, policy *decidev2.
 		}}
 		return result
 	}
+	if _, over := checkSensitiveInfoLimit(r.local.logger(), r.backend, text); over {
+		return unscannedDenial()
+	}
 	outcome, err := r.local.scanSensitiveInfo(ctx, text, allow, deny, r.backend, 0)
+	// A scan the context stopped before it found anything is attested the
+	// same way: it checked nothing, and an error result would fail open.
+	// What an incomplete scan did find is denied below.
+	if len(outcome.Denied) == 0 {
+		if _, stopped := checkSensitiveInfoScanStopped(r.local.logger(), err); stopped {
+			return unscannedDenial()
+		}
+	}
 	if err != nil && len(outcome.Denied) == 0 {
 		result.Result = &decidev2.GuardLocalPolicyResult_Error{Error: &decidev2.ResultError{Code: "LOCAL_POLICY_ERROR", Message: "local policy evaluation failed"}}
 		return result

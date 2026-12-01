@@ -2,6 +2,7 @@ package arcjet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"unicode/utf8"
@@ -196,6 +197,27 @@ func checkSensitiveInfoLimit(log *slog.Logger, backend SensitiveInfoBackend, tex
 			"characters", chars, "limit", limit)
 	}
 	return sensitiveInfoOversize{chars: chars, limit: limit, bundled: bundled}, true
+}
+
+// checkSensitiveInfoScanStopped reports whether a scan error means the scan's
+// context ended before the scan finished, logging one warning to log when it
+// did. The returned message names only the context error, never the text.
+//
+// The sensitive-info rules deny such a scan rather than skip it: the text
+// never reaches Decide, so a skipped rule would let the request through
+// unchecked. A scan's other errors are not covered.
+func checkSensitiveInfoScanStopped(log *slog.Logger, err error) (string, bool) {
+	var cause error
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		cause = context.DeadlineExceeded
+	case errors.Is(err, context.Canceled):
+		cause = context.Canceled
+	default:
+		return "", false
+	}
+	log.Warn("arcjet: sensitive info scan did not finish before its context ended; denying", "cause", cause.Error())
+	return "sensitive info scan did not finish: " + cause.Error(), true
 }
 
 // nativeSensitiveInfoTypes is the set of entity types the bundled WebAssembly
