@@ -209,3 +209,78 @@ func TestRemotePolicyLocalResultDeniesWhenTheScanIsStopped(t *testing.T) {
 		t.Fatalf("an unfinished scan must report no detection: %#v", computed)
 	}
 }
+
+// A backend scan that its context stopped part way can still report what it
+// found. What it found is denied, as for any incomplete scan; only a stopped
+// scan that found nothing is denied as unscanned.
+func TestStoppedScanDeniesWhatItFound(t *testing.T) {
+	found := []DetectedSensitiveInfoEntity{{Start: 0, End: 5, Type: SensitiveInfoGivenName}}
+	for _, tt := range []struct {
+		name    string
+		denied  []DetectedSensitiveInfoEntity
+		wantMsg string
+	}{
+		{name: "found something", denied: found, wantMsg: sensitiveInfoFailureMessage},
+		{name: "found nothing", wantMsg: "sensitive info scan did not finish: context deadline exceeded"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			stopped := &SensitiveInfoIncompleteScanError{Denied: tt.denied, Err: context.DeadlineExceeded}
+			eval := newLazyLocalEvaluator(nil)
+			eval.log = slog.New(slog.DiscardHandler)
+			defer eval.close(context.Background())
+
+			rule := SensitiveInfo(SensitiveInfoOptions{
+				Mode:    ModeLive,
+				Deny:    []EntityType{SensitiveInfoGivenName},
+				Backend: &mockBackend{err: stopped},
+			})
+			decision, err := rule.evaluateLocal(context.Background(), ProtectDetails{}, ProtectOptions{SensitiveInfoValue: "Sarah"}, eval)
+			if err != nil {
+				t.Fatalf("evaluateLocal: %v", err)
+			}
+			if decision == nil || !decision.liveDeny() {
+				t.Fatalf("expected a live denial, got %#v", decision)
+			}
+			if got := decision.decision.GetReason().GetError().GetMessage(); got != tt.wantMsg {
+				t.Fatalf("error reason = %q, want %q", got, tt.wantMsg)
+			}
+
+			guardRule, err := GuardSensitiveInfo(GuardSensitiveInfoOptions{
+				Mode:    ModeLive,
+				Deny:    []EntityType{SensitiveInfoGivenName},
+				Backend: &mockBackend{err: stopped},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub, err := guardRule.Text("Sarah").guardSubmission(context.Background(), eval)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire, err := jsonMarshal(sub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := string(wire)
+			wantDetected := `"detected":false`
+			if len(tt.denied) > 0 {
+				wantDetected = `"detected":true`
+			}
+			if !strings.Contains(body, `"conclusion":"GUARD_CONCLUSION_DENY"`) || !strings.Contains(body, wantDetected) {
+				t.Fatalf("Guard submission = %s, want a computed DENY with %s", body, wantDetected)
+			}
+
+			runtime := newRemotePolicyRuntime(&blockingPolicyClient{}, "key", "ua", eval, &mockBackend{err: stopped})
+			policyRule := &decidev2.GuardLocalSensitiveInfoRule{EntityFilter: &decidev2.GuardLocalSensitiveInfoRule_EntitiesDeny{
+				EntitiesDeny: &decidev2.EntityList{Entities: []string{string(SensitiveInfoGivenName)}},
+			}}
+			computed := runtime.localResult(context.Background(), &decidev2.GuardLocalPolicyProjection{PolicyId: "p1"}, policyRule, "Sarah").GetLocalSensitiveInfo()
+			if computed.GetConclusion() != decidev2.GuardConclusion_GUARD_CONCLUSION_DENY {
+				t.Fatalf("remote policy conclusion = %v, want DENY", computed.GetConclusion())
+			}
+			if computed.GetDetected() != (len(tt.denied) > 0) {
+				t.Fatalf("remote policy detected = %v, want %v", computed.GetDetected(), len(tt.denied) > 0)
+			}
+		})
+	}
+}

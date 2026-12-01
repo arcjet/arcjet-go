@@ -195,8 +195,9 @@ For sensitive info, Go acts before and after the guest call:
   or the context is cancelled) denies, with an error reason naming the
   context error, in Go rather than by the guest. A live local denial
   returns without calling Decide, so it takes effect although the
-  deadline has passed. Any other scan error makes `Protect` skip the
-  local rule, so the rule fails open.
+  deadline has passed. A live scan that failed part way denies what it
+  found instead, whatever stopped it. Any other scan error fails open:
+  `Protect` returns an `ERROR` decision that reports the failure.
 
 ### Guard-path rules (in `guard.go`)
 
@@ -219,11 +220,12 @@ locally via the same factory, then submits:
 ```
 
 The raw text never reaches the server. Input over the scan limit, and a
-scan that the context stops before it finishes, are submitted as a computed
-`DENY` with nothing detected. Any other scan error is submitted as
-`resultError` with code `AJ1200` and a fixed message, never the error's own
-text, because that can contain text the scan was given. Wire shape mirrors arcjet-py's
-`guard/_convert.py:RuleLocalSensitiveInfo`.
+scan that the context stops before it finds anything, are submitted as a
+computed `DENY` with nothing detected. A scan that failed part way is
+submitted as a computed `DENY` of what it found. Any other scan error is
+submitted as `resultError` with code `AJ1200` and a fixed message, never the
+error's own text, because that can contain text the scan was given. Wire
+shape mirrors arcjet-py's `guard/_convert.py:RuleLocalSensitiveInfo`.
 
 The unexported `guardSubmission(ctx, *localEvaluator)` method is the
 seam that lets Guard rules optionally use the shared factory; all
