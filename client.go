@@ -278,7 +278,9 @@ func (c *Client) WithRule(rule Rule) (*Client, error) {
 	return &next, nil
 }
 
-// Close releases local WebAssembly resources held by the client.
+// Close releases local WebAssembly resources held by the client. The compiled
+// WebAssembly stays cached for the life of the process, so a later client
+// reuses it.
 func (c *Client) Close(ctx context.Context) error {
 	if c == nil {
 		return nil

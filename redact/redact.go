@@ -8,7 +8,8 @@
 // before they reach a third-party LLM, sanitising logs, and similar tasks.
 //
 // A Redactor compiles the wasm component once and is safe to reuse across many
-// Redact calls. Closing it releases the wasm runtime.
+// Redact calls. Closing it releases the wasm runtime; the compiled component
+// stays cached for the life of the process, so a later Redactor reuses it.
 //
 // Deprecated: package redact is no longer maintained and will not receive
 // fixes, including security fixes. It will be removed in a future release.
@@ -159,9 +160,10 @@ func New(ctx context.Context, opts Options) (*Redactor, error) {
 	return r, nil
 }
 
-// Close releases the wasm runtime backing the Redactor. It blocks until any
-// in-flight Redact calls finish; subsequent Redact calls return ErrClosed.
-// Close is idempotent.
+// Close releases the wasm runtime backing the Redactor; the compiled component
+// stays cached for the life of the process. It blocks until any in-flight
+// Redact calls finish; subsequent Redact calls return ErrClosed. Close is
+// idempotent.
 func (r *Redactor) Close(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

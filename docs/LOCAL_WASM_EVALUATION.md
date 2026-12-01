@@ -102,7 +102,10 @@ runtime configurations; see [Runtime bounds](#runtime-bounds).
   if any rule is configured, and `scanFactory` if a `SensitiveInfo` rule
   has no backend and so scans with the guest. Compilation is the
   expensive step (~350 ms each); doing it at construction keeps the first
-  request fast.
+  request fast. The factories share `guestconfig`'s compilation cache,
+  so a client built after the first compile reuses the compiled code
+  (~30 ms to build both factories). Clients built at the same time on a
+  cold cache may each compile.
 * `newLazyLocalEvaluator` — used by `GuardClient`. Defers compilation
   until the first call that needs it, because `GuardClient` doesn't see
   its rules until each `Guard` call.
@@ -113,7 +116,11 @@ runtime configurations; see [Runtime bounds](#runtime-bounds).
   so concurrent requests don't serialise on it. Returns a `release`
   closure for `defer`.
 * `close` — sets `closed = true` and drops both factories. Subsequent
-  calls return `ErrWasmClosed`.
+  calls return `ErrWasmClosed`. The compiled code stays in the
+  compilation cache for the life of the process, so closing a client
+  does not free it: about 10 MiB for the two js_req builds. The `redact`
+  package's factory uses the same cache, so its compiled guest also stays
+  after `Redactor.Close`.
 
 ### One instance per call
 

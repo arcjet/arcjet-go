@@ -156,11 +156,9 @@ jobs:
         run: go build ./...
 
       - name: Test
-        # The root package compiles the analyze Wasm module through wazero,
-        # twice for a client with a sensitive-info rule, which is slow enough
-        # under -race to pass Go's default 10m test timeout. Give it headroom
-        # rather than leaving the limit implicit.
-        run: go test -race -shuffle=on -timeout=25m ./...
+        # Race tests run the bundled Wasm guest through wazero. The limit is
+        # set explicitly rather than left to Go's default.
+        run: go test -race -shuffle=on -timeout=15m ./...
 
       - name: Test with GOEXPERIMENT=jsonv2
         # On Go 1.26 this experiment runs encoding/json on json/v2

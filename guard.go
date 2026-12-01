@@ -107,8 +107,9 @@ func NewGuardClient(cfg GuardConfig) (*GuardClient, error) {
 	return client, nil
 }
 
-// Close flushes any buffered capture events, then releases the
-// locally-compiled wasm factory, if any. Safe to call even if no local
+// Close flushes any buffered capture events, then releases the client's
+// local wasm factories, if any. The compiled wasm stays cached for the life
+// of the process, so a later client reuses it. Safe to call even if no local
 // Guard rule was ever used and nothing was captured. A nil ctx is treated
 // as [context.Background] for the flush (one-second default deadline).
 //
