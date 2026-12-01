@@ -13,6 +13,7 @@ import (
 	decidev1 "github.com/arcjet/arcjet-go/internal/proto/decide/v1alpha1"
 	"github.com/arcjet/arcjet-go/internal/proto/decide/v1alpha1/decidev1alpha1connect"
 	decidev2 "github.com/arcjet/arcjet-go/internal/proto/decide/v2"
+	"github.com/arcjet/arcjet-go/internal/proto/decide/v2/decidev2connect"
 )
 
 // mockBackend is a test SensitiveInfoBackend that returns a canned result (or
@@ -590,5 +591,65 @@ func TestGuardSensitiveInfoBundledLimit(t *testing.T) {
 	}
 	if n := strings.Count(logs.String(), "exceeds the bundled analyzer's limit"); n != 1 {
 		t.Fatalf("warnings = %d, want 1: %q", n, logs.String())
+	}
+}
+
+// A scan error can carry text the scan was given: a custom detect callback
+// that panics has its panic message returned in the guest's error. The Guard
+// submission reports the failure with a fixed message, so nothing from the
+// scanned text leaves the process.
+func TestGuardSensitiveInfoScanErrorKeepsTextLocal(t *testing.T) {
+	const marker = "MARKERTOKEN"
+	handler := &testGuardHandler{resp: &decidev2.GuardResponse{
+		Decision: &decidev2.GuardDecision{Id: "gdec_err", Conclusion: decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW},
+	}}
+	path, h := decidev2connect.NewDecideServiceHandler(handler)
+	mux := http.NewServeMux()
+	mux.Handle(path, h)
+	client, err := NewGuardClient(GuardConfig{
+		Key:        "ajkey_test",
+		BaseURL:    "http://arcjet.test",
+		HTTPClient: &http.Client{Transport: handlerTransport{handler: mux}},
+		SensitiveInfoDetect: func(_ context.Context, tokens []string) []EntityType {
+			for _, tok := range tokens {
+				if strings.Contains(tok, marker) {
+					panic("cannot classify " + tok)
+				}
+			}
+			return make([]EntityType, len(tokens))
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close(context.Background())
+	rule, err := GuardSensitiveInfo(GuardSensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{SensitiveInfoEmail}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := client.Guard(context.Background(), GuardRequest{
+		Label: "tools.scan-error",
+		Rules: []GuardRuleInput{rule.Text("hello " + marker + " world")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	subs := handler.seen.GetRuleSubmissions()
+	if len(subs) != 1 {
+		t.Fatalf("submissions = %d, want 1", len(subs))
+	}
+	resultErr := subs[0].GetRule().GetLocalSensitiveInfo().GetResultError()
+	if resultErr == nil {
+		t.Fatal("expected resultError")
+	}
+	if resultErr.GetCode() != "AJ1200" || resultErr.GetMessage() != "local sensitive info scan failed" {
+		t.Fatalf("resultError = %q / %q", resultErr.GetCode(), resultErr.GetMessage())
+	}
+	wire, err := jsonMarshal(handler.seen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(wire), marker) {
+		t.Fatalf("request contains text from the scan: %s", wire)
 	}
 }

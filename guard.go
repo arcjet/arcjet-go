@@ -1128,7 +1128,10 @@ func (r *GuardSensitiveInfoRule) Text(text string) GuardRuleInput {
 		}
 		outcome, err := eval.scanSensitiveInfo(ctx, text, allow, deny, backend, 0)
 		if err != nil {
-			payload["resultError"] = map[string]any{"message": err.Error(), "code": "AJ1200"}
+			// The message is fixed because a scan error can carry the scanned
+			// text: a custom detect callback's panic message is returned in the
+			// guest's error, and a backend's error is its own to word.
+			payload["resultError"] = map[string]any{"message": "local sensitive info scan failed", "code": "AJ1200"}
 			// Fail open: the scan error is reported to Arcjet via resultError in
 			// the submission, so the Guard call proceeds rather than erroring.
 			return r.base.submission(map[string]any{"localSensitiveInfo": payload}), nil //nolint:nilerr // fail open (see above)
