@@ -848,3 +848,58 @@ func TestScanSensitiveInfoMixedEncodingCustomToken(t *testing.T) {
 		t.Fatalf("denied %s at %q, want %s at \"café\"", e.IdentifiedType, got, label)
 	}
 }
+
+// Only sensitive-info scans run on the cancellable factory: a done context
+// stops a scan, while the fingerprint every Protect computes runs to
+// completion without the per-loop cancellation checks.
+func TestLocalEvaluatorCancelsOnlySensitiveInfoScans(t *testing.T) {
+	evaluator, err := newLocalEvaluator(context.Background(), []Rule{
+		SensitiveInfo(SensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{SensitiveInfoEmail}}),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer evaluator.close(context.Background())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := evaluator.scanSensitiveInfo(ctx, "reach me at test@example.com", nil, []EntityType{SensitiveInfoEmail}, nil, 0); err == nil {
+		t.Fatal("scanSensitiveInfo with a done context: err = nil, want an error")
+	}
+	fingerprint, err := evaluator.fingerprint(ctx, ProtectDetails{IP: "203.0.113.10", Method: "GET", Host: "example.com", Path: "/"}, []string{"ip.src"})
+	if err != nil {
+		t.Fatalf("fingerprint with a done context: %v", err)
+	}
+	if fingerprint == "" {
+		t.Fatal("fingerprint is empty")
+	}
+}
+
+// The scan factory is compiled at construction only when a SensitiveInfo rule
+// scans with the guest, so a client without one doesn't compile the guest
+// twice.
+func TestLocalEvaluatorWarmsScanFactoryForSensitiveInfoRules(t *testing.T) {
+	for name, tc := range map[string]struct {
+		rule     Rule
+		wantScan bool
+	}{
+		"sensitive info": {SensitiveInfo(SensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{SensitiveInfoEmail}}), true},
+		// A backend scans the text itself, so the guest never does.
+		"sensitive info with a backend": {SensitiveInfo(SensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{SensitiveInfoEmail}, Backend: &mockBackend{}}), false},
+		"bot detection":                 {DetectBot(BotOptions{Mode: ModeLive, Deny: []string{"CURL"}}), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			evaluator, err := newLocalEvaluator(context.Background(), []Rule{tc.rule}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer evaluator.close(context.Background())
+			if evaluator.factory == nil {
+				t.Fatal("expected the request-rule factory to be warmed")
+			}
+			if got := evaluator.scanFactory != nil; got != tc.wantScan {
+				t.Fatalf("scan factory warmed = %v, want %v", got, tc.wantScan)
+			}
+		})
+	}
+}

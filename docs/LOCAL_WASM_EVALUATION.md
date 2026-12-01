@@ -87,26 +87,32 @@ when a callback is set.
 
 ```go
 type localEvaluator struct {
-    mu        sync.Mutex
-    factory   *jsreq.JsReqFactory
-    closed    bool
-    callbacks jsreq.Callbacks
+    mu          sync.Mutex
+    factory     *jsreq.JsReqFactory // fingerprint, bot, email, filter
+    scanFactory *jsreq.JsReqFactory // sensitive-info scans, cancellable
+    closed      bool
+    callbacks   jsreq.Callbacks
 }
 ```
 
-* `newLocalEvaluator` — used by `Client`. Eagerly compiles the factory
-  if any rule reports a `localKind`. Compilation is the expensive step
-  (~hundreds of ms); doing it at construction keeps the first request
-  fast.
+The evaluator compiles the same guest into two factories with different
+runtime configurations; see [Runtime bounds](#runtime-bounds).
+
+* `newLocalEvaluator` — used by `Client`. Eagerly compiles `factory`
+  if any rule is configured, and `scanFactory` if a `SensitiveInfo` rule
+  has no backend and so scans with the guest. Compilation is the
+  expensive step (~350 ms each); doing it at construction keeps the first
+  request fast.
 * `newLazyLocalEvaluator` — used by `GuardClient`. Defers compilation
   until the first call that needs it, because `GuardClient` doesn't see
   its rules until each `Guard` call.
-* `factoryLazy` — single entry point for both modes. Holds `mu` only
-  long enough to compile-or-return, never across instantiation.
-* `instance` — `factory.Instantiate(ctx)` runs outside the lock so
-  concurrent requests don't serialise on it. Returns a `release`
+* `factoryLazy` / `scanFactoryLazy` — the entry points for both modes.
+  Each holds `mu` only long enough to compile-or-return, never across
+  instantiation.
+* `instance` / `scanInstance` — `Instantiate(ctx)` runs outside the lock
+  so concurrent requests don't serialise on it. Returns a `release`
   closure for `defer`.
-* `close` — sets `closed = true` and drops the factory. Subsequent
+* `close` — sets `closed = true` and drops both factories. Subsequent
   calls return `ErrWasmClosed`.
 
 ### One instance per call
@@ -120,17 +126,25 @@ matches arcjet-py's `Component.from_file` (compile once) + fresh
 
 ### Runtime bounds
 
-The factory compiles the guest with `guestconfig.RuntimeConfig()`, which
-bounds every call into it:
+Both factories cap memory. Only the scan factory stops a call when its
+context is done:
 
-* `WithCloseOnContextDone(true)` — a call stops when the caller's context
-  is done and returns a `*sys.ExitError`. Stopping a call closes the
-  instance it ran on, which was going to be discarded after the call
-  anyway.
-* `WithMemoryLimitPages(16384)` — each instance's linear memory is capped
-  at 1 GiB instead of the 4 GiB a wasm32 guest can address. Guest memory
-  grows with the text scanned, so the cap sets the largest text a call can
-  handle; `guestconfig.go` records the measurements.
+* `WithMemoryLimitPages(16384)` (`guestconfig.RuntimeConfig()`, both
+  factories) — each instance's linear memory is capped at 1 GiB instead
+  of the 4 GiB a wasm32 guest can address. Guest memory grows with the
+  text scanned, so the cap sets the largest text a call can handle;
+  `guestconfig.go` records the measurements.
+* `WithCloseOnContextDone(true)` (`guestconfig.CancellableRuntimeConfig()`,
+  `scanFactory` and the `redact` package's factory) — a call stops when
+  the caller's context is done and returns a `*sys.ExitError`. Stopping a
+  call closes the instance it ran on, which was going to be discarded
+  after the call anyway.
+
+Cancellation is limited to text scans because it is not free: the guest
+checks for it in every loop. A scan can run for seconds, so the check is
+worth its cost there. Fingerprinting runs on every request, and with the
+check it took about three times as long for a request with 200 headers
+and 200 cookies, and about eight times as long with 16,000 of each.
 
 Every generated export returns an error instead of panicking. A guest
 trap, a refused memory grow, a done context, and a panic in a host

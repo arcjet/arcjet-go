@@ -49,9 +49,12 @@ const (
 )
 
 type ruleFunc struct {
-	build           func() (map[string]any, error)
-	local           func(context.Context, ProtectDetails, ProtectOptions, *localEvaluator) (*localDecision, error)
-	kind            localKind
+	build func() (map[string]any, error)
+	local func(context.Context, ProtectDetails, ProtectOptions, *localEvaluator) (*localDecision, error)
+	kind  localKind
+	// scansWithGuest marks a SensitiveInfo rule without a backend, which
+	// scans text with the bundled guest; see ruleScansWithGuest.
+	scansWithGuest  bool
 	id              string
 	characteristics []string
 	priority        int
@@ -70,6 +73,13 @@ func (f ruleFunc) evaluateLocal(ctx context.Context, details ProtectDetails, opt
 
 func (f ruleFunc) localKind() localKind {
 	return f.kind
+}
+
+// ruleScansWithGuest reports whether rule scans text with the bundled guest,
+// so the client compiles the cancellable scan factory at construction.
+func ruleScansWithGuest(rule Rule) bool {
+	f, ok := rule.(ruleFunc)
+	return ok && f.scansWithGuest
 }
 
 func (f ruleFunc) ruleID() string {
@@ -420,7 +430,8 @@ func SensitiveInfo(opts SensitiveInfoOptions) Rule {
 			}
 			return evaluator.detectSensitiveInfo(ctx, opts, details, options)
 		},
-		kind: localKindSensitiveInfo,
+		kind:           localKindSensitiveInfo,
+		scansWithGuest: opts.Backend == nil,
 		id: hashKey(
 			"sensitive_info", "1",
 			string(opts.Mode),

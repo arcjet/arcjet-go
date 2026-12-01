@@ -69,8 +69,8 @@ func TestDefaultRuntimeConfigIgnoresDoneContext(t *testing.T) {
 // oversizeText returns text whose redaction needs more guest memory than
 // guestconfig.MemoryLimitPages allows, but well under wasm's 4 GiB, so only
 // the limit makes the call fail. Single-letter words are the densest input
-// measured: redacting n bytes of them peaks near 63n bytes of guest memory, so
-// a text of limit/48 bytes needs about 1.3 times the limit.
+// measured, and under the limit redacting them fails past about 16 MiB, where
+// the guest doubles a buffer; this text is about 21 MiB.
 func oversizeText() string {
 	n := guestconfig.MemoryLimitPages * 65536 / 48
 	return strings.Repeat("a ", n/2)

@@ -43,10 +43,14 @@ func (d *localDecision) liveDeny() bool {
 }
 
 type localEvaluator struct {
-	mu        sync.Mutex
-	factory   *jsreq.JsReqFactory
-	closed    bool
-	callbacks jsreq.Callbacks
+	mu      sync.Mutex
+	factory *jsreq.JsReqFactory
+	// scanFactory runs sensitive-info scans. It is compiled separately, with
+	// cancellation enabled (see jsreq.NewCancellableFactory), so the checks
+	// that cost a scan little don't slow every other call.
+	scanFactory *jsreq.JsReqFactory
+	closed      bool
+	callbacks   jsreq.Callbacks
 	// detect is the public custom detection callback, retained so the
 	// pluggable-backend path can forward it (the wasm path uses callbacks).
 	detect SensitiveInfoDetect
@@ -83,6 +87,11 @@ func newLocalEvaluator(ctx context.Context, rules []Rule, detect SensitiveInfoDe
 	}
 	if _, err := evaluator.factoryLazy(ctx); err != nil {
 		return nil, err
+	}
+	if slices.ContainsFunc(rules, ruleScansWithGuest) {
+		if _, err := evaluator.scanFactoryLazy(ctx); err != nil {
+			return nil, err
+		}
 	}
 	return evaluator, nil
 }
@@ -311,7 +320,7 @@ func (e *localEvaluator) scanSensitiveInfo(ctx context.Context, text string, all
 		return scanSensitiveInfoBackend(ctx, text, allow, deny, backend, e.detect)
 	}
 
-	inst, release, err := e.instance(ctx)
+	inst, release, err := e.scanInstance(ctx)
 	if err != nil {
 		return sensitiveInfoOutcome{}, err
 	}
@@ -439,7 +448,17 @@ func localDeny(ruleID string, mode Mode, ttl uint32, reason *decidev1.Reason) *l
 // stays cached on the evaluator. Instantiation runs outside the lock so
 // concurrent requests don't serialize on it.
 func (e *localEvaluator) instance(ctx context.Context) (*jsreq.JsReqInstance, func(), error) {
-	factory, err := e.factoryLazy(ctx)
+	return instantiate(ctx, e.factoryLazy)
+}
+
+// scanInstance is instance for a sensitive-info scan: the instance comes from
+// the cancellable scan factory.
+func (e *localEvaluator) scanInstance(ctx context.Context) (*jsreq.JsReqInstance, func(), error) {
+	return instantiate(ctx, e.scanFactoryLazy)
+}
+
+func instantiate(ctx context.Context, factoryLazy func(context.Context) (*jsreq.JsReqFactory, error)) (*jsreq.JsReqInstance, func(), error) {
+	factory, err := factoryLazy(ctx)
 	if err != nil {
 		return nil, func() {}, err
 	}
@@ -454,19 +473,29 @@ func (e *localEvaluator) instance(ctx context.Context) (*jsreq.JsReqInstance, fu
 // access. After `close` has run, returns ErrWasmClosed so post-teardown
 // requests don't silently reopen the module.
 func (e *localEvaluator) factoryLazy(ctx context.Context) (*jsreq.JsReqFactory, error) {
+	return e.compileOnce(ctx, &e.factory, jsreq.NewFactory)
+}
+
+// scanFactoryLazy is factoryLazy for the cancellable scan factory.
+func (e *localEvaluator) scanFactoryLazy(ctx context.Context) (*jsreq.JsReqFactory, error) {
+	return e.compileOnce(ctx, &e.scanFactory, jsreq.NewCancellableFactory)
+}
+
+// compileOnce returns *slot, compiling it with newFactory on first access.
+func (e *localEvaluator) compileOnce(ctx context.Context, slot **jsreq.JsReqFactory, newFactory func(context.Context, jsreq.Callbacks) (*jsreq.JsReqFactory, error)) (*jsreq.JsReqFactory, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
 		return nil, fmt.Errorf("arcjet: %w", ErrWasmClosed)
 	}
-	if e.factory != nil {
-		return e.factory, nil
+	if *slot != nil {
+		return *slot, nil
 	}
-	factory, err := jsreq.NewFactory(ctx, e.callbacks)
+	factory, err := newFactory(ctx, e.callbacks)
 	if err != nil {
 		return nil, err
 	}
-	e.factory = factory
+	*slot = factory
 	return factory, nil
 }
 
@@ -477,9 +506,11 @@ func (e *localEvaluator) close(ctx context.Context) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.closed = true
-	if e.factory != nil {
-		e.factory.Close(ctx)
-		e.factory = nil
+	for _, factory := range []**jsreq.JsReqFactory{&e.factory, &e.scanFactory} {
+		if *factory != nil {
+			(*factory).Close(ctx)
+			*factory = nil
+		}
 	}
 	return nil
 }

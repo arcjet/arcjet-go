@@ -3,6 +3,8 @@ package jsreq
 import (
 	"context"
 
+	"github.com/tetratelabs/wazero"
+
 	"github.com/arcjet/arcjet-go/internal/local/guestconfig"
 )
 
@@ -25,13 +27,26 @@ type Callbacks struct {
 // five-interface wiring inside this package means callers never handle
 // the import interfaces individually.
 //
-// The factory uses guestconfig.RuntimeConfig: a call stops when its context
-// is done, and each instance's memory is capped at
-// guestconfig.MemoryLimitPages.
+// The factory uses guestconfig.RuntimeConfig: each instance's memory is
+// capped at guestconfig.MemoryLimitPages, and a call runs to completion even
+// when its context is done. Use it for the short calls every request makes;
+// NewCancellableFactory is for sensitive-info scans.
 func NewFactory(ctx context.Context, cb Callbacks) (*JsReqFactory, error) {
+	return newFactory(ctx, guestconfig.RuntimeConfig(), cb)
+}
+
+// NewCancellableFactory is NewFactory with guestconfig.CancellableRuntimeConfig:
+// a call also stops when its context is done. A sensitive-info scan of
+// caller-supplied text can run for seconds, so it uses this factory; the
+// cancellation checks would slow every other call.
+func NewCancellableFactory(ctx context.Context, cb Callbacks) (*JsReqFactory, error) {
+	return newFactory(ctx, guestconfig.CancellableRuntimeConfig(), cb)
+}
+
+func newFactory(ctx context.Context, config wazero.RuntimeConfig, cb Callbacks) (*JsReqFactory, error) {
 	return NewJsReqFactory(
 		ctx,
-		guestconfig.RuntimeConfig(),
+		config,
 		defaultEmailOverrides{},
 		sensitiveInfoIdentifier{detect: cb.DetectSensitiveInfo},
 		defaultBotVerifier{},

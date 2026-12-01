@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/sys"
 
 	"github.com/arcjet/arcjet-go/internal/local/guestconfig"
@@ -31,10 +30,10 @@ func newTestInstance(t *testing.T, factory *JsReqFactory) *JsReqInstance {
 	return inst
 }
 
-func TestNewFactoryStopsCallOnDoneContext(t *testing.T) {
-	factory, err := NewFactory(context.Background(), Callbacks{})
+func TestNewCancellableFactoryStopsCallOnDoneContext(t *testing.T) {
+	factory, err := NewCancellableFactory(context.Background(), Callbacks{})
 	if err != nil {
-		t.Fatalf("NewFactory: %v", err)
+		t.Fatalf("NewCancellableFactory: %v", err)
 	}
 	t.Cleanup(func() { factory.Close(context.Background()) })
 	inst := newTestInstance(t, factory)
@@ -48,14 +47,15 @@ func TestNewFactoryStopsCallOnDoneContext(t *testing.T) {
 	}
 }
 
-// TestDefaultRuntimeConfigIgnoresDoneContext is the control for
-// TestNewFactoryStopsCallOnDoneContext: without CloseOnContextDone, wazero
-// runs the same call to completion.
-func TestDefaultRuntimeConfigIgnoresDoneContext(t *testing.T) {
-	factory, err := NewJsReqFactory(context.Background(), wazero.NewRuntimeConfig(),
-		defaultEmailOverrides{}, sensitiveInfoIdentifier{}, defaultBotVerifier{}, defaultBotIdentifier{}, defaultFilterOverrides{})
+// TestNewFactoryIgnoresDoneContext checks that the factory for request
+// rules runs a call to completion on a done context. CloseOnContextDone makes
+// the guest check for cancellation in every loop, which costs fingerprinting
+// several times its runtime on a request with many headers, so only the
+// cancellable factory enables it.
+func TestNewFactoryIgnoresDoneContext(t *testing.T) {
+	factory, err := NewFactory(context.Background(), Callbacks{})
 	if err != nil {
-		t.Fatalf("NewJsReqFactory: %v", err)
+		t.Fatalf("NewFactory: %v", err)
 	}
 	t.Cleanup(func() { factory.Close(context.Background()) })
 	inst := newTestInstance(t, factory)
@@ -74,22 +74,29 @@ func TestDefaultRuntimeConfigIgnoresDoneContext(t *testing.T) {
 // oversizeText returns text whose scan needs more guest memory than
 // guestconfig.MemoryLimitPages allows, but well under wasm's 4 GiB, so only
 // the limit makes the call fail. Single-letter words are the densest input
-// measured: a scan of n bytes of them peaks near 63n bytes of guest memory, so
-// a text of limit/48 bytes needs about 1.3 times the limit.
+// measured, and under the limit a scan of them fails past about 16 MiB, where
+// the guest doubles a buffer; this text is about 21 MiB.
 func oversizeText() string {
 	n := guestconfig.MemoryLimitPages * 65536 / 48
 	return strings.Repeat("a ", n/2)
 }
 
-func TestNewFactoryLimitsGuestMemory(t *testing.T) {
-	factory, err := NewFactory(context.Background(), Callbacks{})
-	if err != nil {
-		t.Fatalf("NewFactory: %v", err)
-	}
-	t.Cleanup(func() { factory.Close(context.Background()) })
-	inst := newTestInstance(t, factory)
+func TestFactoriesLimitGuestMemory(t *testing.T) {
+	for name, newFactory := range map[string]func(context.Context, Callbacks) (*JsReqFactory, error){
+		"NewFactory":            NewFactory,
+		"NewCancellableFactory": NewCancellableFactory,
+	} {
+		t.Run(name, func(t *testing.T) {
+			factory, err := newFactory(context.Background(), Callbacks{})
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			t.Cleanup(func() { factory.Close(context.Background()) })
+			inst := newTestInstance(t, factory)
 
-	if _, err := inst.DetectSensitiveInfo(context.Background(), oversizeText(), detectConfig()); err == nil {
-		t.Fatal("DetectSensitiveInfo of text larger than the memory limit allows: err = nil, want an error")
+			if _, err := inst.DetectSensitiveInfo(context.Background(), oversizeText(), detectConfig()); err == nil {
+				t.Fatal("DetectSensitiveInfo of text larger than the memory limit allows: err = nil, want an error")
+			}
+		})
 	}
 }

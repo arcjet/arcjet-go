@@ -31,15 +31,29 @@ import "github.com/tetratelabs/wazero"
 // invalid bytes scanned as Latin-1 all stop at the same count.
 const MemoryLimitPages = 16384
 
-// RuntimeConfig returns the wazero runtime configuration for a guest factory.
-//
-// CloseOnContextDone makes a call stop when its context is done, so the
-// caller's deadline or cancellation also stops a guest that loops. Stopping a
-// call closes the instance it ran on. Every caller instantiates a fresh
-// instance per call and closes it afterwards, so this only closes an instance
-// that was going to be discarded.
+// RuntimeConfig returns the wazero runtime configuration for a guest factory
+// whose calls are short and run on every request, such as fingerprinting and
+// bot, email and filter rules. It caps memory but does not stop a call when
+// its context is done: see [CancellableRuntimeConfig] for the cost.
 func RuntimeConfig() wazero.RuntimeConfig {
 	return wazero.NewRuntimeConfig().
-		WithCloseOnContextDone(true).
 		WithMemoryLimitPages(MemoryLimitPages)
+}
+
+// CancellableRuntimeConfig returns [RuntimeConfig] with CloseOnContextDone, for
+// a guest factory that scans caller-supplied text, whose calls can run for
+// seconds.
+//
+// CloseOnContextDone makes a call stop when its context is done, so the
+// caller's deadline or cancellation also stops a long scan or a guest that
+// loops. Stopping a call closes the instance it ran on. Every caller
+// instantiates a fresh instance per call and closes it afterwards, so this
+// only closes an instance that was going to be discarded.
+//
+// The guest then checks for cancellation in every loop, which makes
+// loop-heavy calls slower: fingerprinting a request with 200 headers and 200
+// cookies took about three times as long, and with 16,000 of each about eight
+// times. That is why [RuntimeConfig] leaves it off.
+func CancellableRuntimeConfig() wazero.RuntimeConfig {
+	return RuntimeConfig().WithCloseOnContextDone(true)
 }
