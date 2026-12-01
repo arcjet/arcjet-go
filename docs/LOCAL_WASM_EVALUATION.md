@@ -4,8 +4,11 @@ How arcjet-go evaluates local rules (bot detection, email validation,
 filter matching, sensitive info detection) via the shared
 `arcjet_analyze_js_req` WebAssembly component — the same module
 [`@arcjet/analyze-wasm`][js-analyze] and [`arcjet._analyze`][py-analyze]
-load. All three SDKs and the Decide service make identical local
-decisions because they share these bytes.
+load. All three SDKs and the Decide service make identical decisions on
+the text the guest scans because they share these bytes. Two sensitive-info
+steps run in Go before the guest is called: input over the scan limit is
+denied without reaching the guest, and bytes that are not valid UTF-8 are
+transcoded (see [Rule wiring](#rule-wiring)).
 
 [js-analyze]: https://github.com/arcjet/arcjet-js/tree/main/analyze-wasm
 [py-analyze]: https://github.com/arcjet/arcjet-py/tree/main/src/arcjet/_analyze
@@ -19,6 +22,9 @@ internal/local/jsreq/
 ├── imports.go         # hand-written: NewFactory + host callback defaults
 ├── imports_test.go    # in-package unit tests for the import layer
 └── js_req.wasm        # wizered core wasm, embedded via //go:embed
+
+internal/local/guestconfig/
+└── guestconfig.go     # wazero runtime config shared by both guests
 
 local_decision.go      # localEvaluator: factory lifecycle + per-rule eval
 ```
@@ -112,6 +118,26 @@ the per-call work is just instantiation, which is cheap (~ms). This
 matches arcjet-py's `Component.from_file` (compile once) + fresh
 `Store`/`Instance` per call.
 
+### Runtime bounds
+
+The factory compiles the guest with `guestconfig.RuntimeConfig()`, which
+bounds every call into it:
+
+* `WithCloseOnContextDone(true)` — a call stops when the caller's context
+  is done and returns a `*sys.ExitError`. Stopping a call closes the
+  instance it ran on, which was going to be discarded after the call
+  anyway.
+* `WithMemoryLimitPages(16384)` — each instance's linear memory is capped
+  at 1 GiB instead of the 4 GiB a wasm32 guest can address. Guest memory
+  grows with the text scanned, so the cap sets the largest text a call can
+  handle; `guestconfig.go` records the measurements.
+
+Every generated export returns an error instead of panicking. A guest
+trap, a refused memory grow, a done context, and a panic in a host
+callback (which wazero recovers) all reach the caller as an error. A
+panic's message is part of that error, so it can contain text the
+callback was given.
+
 ## Rule wiring
 
 ### HTTP-path rules (in `local_decision.go`)
@@ -122,6 +148,20 @@ Each `Rule` from `rules.go` reports a `localKind` bit; `validateEmail`
 `inst.DetectBot` / `inst.MatchFilters` / `inst.DetectSensitiveInfo`
 generated method. Returns from the wasm are records (not JSON strings)
 so no `json.Unmarshal` is needed on the way out.
+
+For sensitive info, Go acts before and after the guest call:
+
+* `checkSensitiveInfoLimit` denies input with more characters than the
+  scan limit without calling the guest: `BundledSensitiveInfoMaxInputChars`
+  without a backend, or a backend's `MaxInputChars`. This denial is made
+  in Go, not by the guest; it carries an error reason that gives the
+  character count and the limit.
+* `scanSensitiveInfo` passes text that is not valid UTF-8 through
+  `transcodeInvalidBytes`, which replaces each invalid byte with the rune
+  of the same value and keeps valid runes as they are. The guest therefore
+  sees exactly as many characters as the limit counted, and entity offsets
+  are mapped back to byte offsets in the caller's text.
+* A scan error makes `Protect` skip the local rule, so the rule fails open.
 
 ### Guard-path rules (in `guard.go`)
 
@@ -143,8 +183,12 @@ locally via the same factory, then submits:
 }
 ```
 
-The raw text never reaches the server. Wire shape mirrors
-arcjet-py's `guard/_convert.py:RuleLocalSensitiveInfo`.
+The raw text never reaches the server. Input over the scan limit is
+submitted as a computed `DENY` with nothing detected, without calling the
+guest. A scan error is submitted as `resultError` with code `AJ1200` and a
+fixed message, never the error's own text, because that can contain text
+the scan was given. Wire shape mirrors arcjet-py's
+`guard/_convert.py:RuleLocalSensitiveInfo`.
 
 The unexported `guardSubmission(ctx, *localEvaluator)` method is the
 seam that lets Guard rules optionally use the shared factory; all
