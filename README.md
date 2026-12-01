@@ -752,6 +752,13 @@ government identifiers.
 > `SERVER` inputs longer than 2 KB, so to screen text longer than about 100 KB,
 > split it into parts and screen each part in its own call.
 
+Without a backend, the SDK's bundled analyzer detects emails, phone numbers, IP
+addresses and credit card numbers. It scans at most
+`arcjet.BundledSensitiveInfoMaxInputChars` (8,388,608) characters, and the
+`SensitiveInfo` and `GuardSensitiveInfo` rules deny longer input without
+scanning it, as described above for `MaxInputChars`. Each byte that is not valid
+UTF-8 counts as one character.
+
 See the [module README](./sensitiveinfo/rampart/README.md) for the full entity
 list and details.
 

@@ -8,11 +8,12 @@ import "github.com/tetratelabs/wazero"
 // wasm pages: 16384 pages is 1 GiB, a quarter of the 4 GiB a wasm32 guest
 // could otherwise grow to in the host process.
 //
-// Guest memory grows with the text scanned, and local evaluation scans
-// whatever text the caller passes, so this limit sets the largest text a
-// DetectSensitiveInfo or Redact call can handle; a larger one returns an
-// error. Measured peak memory after one call on a fresh instance, for 8 MiB
-// of text:
+// Guest memory grows with the text scanned, so this limit sets the largest
+// text a DetectSensitiveInfo or Redact call can handle; a larger one returns
+// an error. The sensitive-info rules never pass DetectSensitiveInfo more than
+// arcjet.BundledSensitiveInfoMaxInputChars characters, half the most that
+// scans under this limit. Redact has no such limit. Measured peak memory after
+// one call on a fresh instance, for 8 MiB of text:
 //
 //   - prose mixed with emails, card numbers, phone numbers and IP addresses:
 //     1458 pages (DetectSensitiveInfo), 1497 pages (Redact)
@@ -24,7 +25,10 @@ import "github.com/tetratelabs/wazero"
 // guest doubles a buffer. Under this limit the largest text that succeeds, to
 // within 16 KiB, is about 16.0 MiB (16,775,168 bytes) of single-letter words,
 // 45.3 MiB of plain prose and 66.5 MiB of the mixed text, for either call; a
-// call past that fails with a wasm trap.
+// call past that fails with a wasm trap. Counted in characters,
+// DetectSensitiveInfo on one-character words fails past about 16.0 million
+// whatever their width in bytes: ASCII, two- and three-byte runes, emoji, and
+// invalid bytes scanned as Latin-1 all stop at the same count.
 const MemoryLimitPages = 16384
 
 // RuntimeConfig returns the wazero runtime configuration for a guest factory.

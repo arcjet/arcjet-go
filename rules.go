@@ -379,8 +379,9 @@ type SensitiveInfoOptions struct {
 	// and [SensitiveInfoCreditCardNumber] are detected.
 	//
 	// When the backend declares a scan limit ([SensitiveInfoBackendLimiter]),
-	// a value with more characters than the limit is denied without being
-	// scanned. The rule result has conclusion DENY and an error reason that
+	// or without a backend, where the limit is
+	// [BundledSensitiveInfoMaxInputChars], a value with more characters than
+	// the limit is denied without being scanned. The rule result has conclusion DENY and an error reason that
 	// gives the character count and the limit, so [Decision.IsDenied] and
 	// [Decision.IsErrored] both report true and Reason.IsSensitiveInfo
 	// reports false. In DRY_RUN mode the rule logs a warning and doesn't deny.

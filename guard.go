@@ -1018,8 +1018,9 @@ type GuardSensitiveInfoOptions struct {
 	// and [SensitiveInfoCreditCardNumber] are detected.
 	//
 	// When the backend declares a scan limit ([SensitiveInfoBackendLimiter]),
-	// text with more characters than the limit is denied without being
-	// scanned: the submission carries a computed DENY with no detected
+	// or without a backend, where the limit is
+	// [BundledSensitiveInfoMaxInputChars], text with more characters than the
+	// limit is denied without being scanned: the submission carries a computed DENY with no detected
 	// entities, which Arcjet enforces when the rule is LIVE.
 	Backend SensitiveInfoBackend
 	// Label identifies this rule in the Arcjet dashboard.

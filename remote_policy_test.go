@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -364,5 +365,26 @@ func TestRemotePolicyLocalResultDeniesInputOverTheBackendLimit(t *testing.T) {
 				t.Fatalf("an unscanned value must report no detection: %#v", computed)
 			}
 		})
+	}
+}
+
+func TestRemotePolicyLocalResultDeniesInputOverTheBundledLimit(t *testing.T) {
+	policy := &decidev2.GuardLocalPolicyProjection{PolicyId: "policy-id", Revision: "revision-1"}
+	rule := &decidev2.GuardLocalSensitiveInfoRule{EntityFilter: &decidev2.GuardLocalSensitiveInfoRule_EntitiesDeny{
+		EntitiesDeny: &decidev2.EntityList{Entities: []string{"EMAIL"}},
+	}}
+	eval := newLazyLocalEvaluator(nil)
+	defer eval.close(context.Background())
+	runtime := newRemotePolicyRuntime(&blockingPolicyClient{}, "key", "ua", eval, nil)
+	text := strings.Repeat("a", BundledSensitiveInfoMaxInputChars+1)
+	computed := runtime.localResult(context.Background(), policy, rule, text).GetLocalSensitiveInfo()
+	if computed == nil {
+		t.Fatal("want a computed local result")
+	}
+	if computed.GetConclusion() != decidev2.GuardConclusion_GUARD_CONCLUSION_DENY {
+		t.Fatalf("conclusion = %v, want DENY", computed.GetConclusion())
+	}
+	if computed.GetDetected() || len(computed.GetDetectedEntityTypes()) != 0 || len(computed.GetDetectedEntities()) != 0 {
+		t.Fatalf("an unscanned value must report no detection: %#v", computed)
 	}
 }
