@@ -1682,7 +1682,9 @@ _ = guard.Close(ctx)
 
 `Flush` is optional, repeatable, and does not close the client. If its
 deadline expires, remaining events belonging to that flush are dropped and
-the client stays usable. `Close` flushes first, then releases local wasm.
+the client stays usable. `Close` flushes first, then releases local wasm. The
+compiled wasm stays cached for the life of the process, so a later client
+reuses it.
 
 Metadata has the same nested-JSON shape and limits as `Guard`. A dropped key
 travels with the event as `local_warnings`. A capture that is dropped before
