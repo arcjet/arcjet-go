@@ -149,8 +149,8 @@ error, a resolver error, an invalid label), the tool does not run and the
 model receives `arcjet.NewGuardUnavailableResult()`, whose `reason` is `ERROR`
 with a five second retry hint. `GuardMiddleware` ends the run with that
 message as assistant text. Set `OnGuardError: arcjet.OnGuardErrorAllow` on a
-policy to run anyway; the capture outcome is then `degraded`. A `DENY` always
-blocks.
+policy to proceed after an eligible availability failure. The capture outcome
+is then `degraded`. Service denials and known live-rule denials still block.
 
 `OnGuardErrorAllow` covers availability only. A request Arcjet could not use
 at all, such as an invalid `Action` or a rule whose key is empty, is denied

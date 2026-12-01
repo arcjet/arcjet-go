@@ -75,7 +75,9 @@ type GuardDecision struct {
 	// Warnings are decision-level diagnostics from request validation (e.g. an
 	// invalid metadata key that was stripped). The decision is still valid;
 	// warnings never change the conclusion.
-	Warnings []Warning
+	Warnings                []Warning
+	requiredChecksCompleted bool
+	overridableUnavailable  bool
 }
 
 // IsAllowed reports whether Arcjet allowed the Guard call.
@@ -91,7 +93,7 @@ func (d GuardDecision) IsDenied() bool {
 // ErrorResults returns the rule results that errored — rules (or the decision
 // itself) that could not be processed. Empty when nothing errored. Each carries
 // its *ArcjetError in Error; correlate one to a rule via ConfigID/InputID.
-// Arcjet fails open, so an errored result is still ALLOW.
+// An errored rule result uses an ALLOW placeholder. The aggregate can deny.
 func (d GuardDecision) ErrorResults() []GuardRuleResult {
 	var out []GuardRuleResult
 	for _, r := range d.Results {
@@ -101,11 +103,11 @@ func (d GuardDecision) ErrorResults() []GuardRuleResult {
 	}
 	for _, r := range d.PolicyResults {
 		if r.Error != nil {
-			out = append(out, erroredGuardRuleResult("", "", r.Error.Code, r.Error.Message))
+			out = append(out, erroredGuardRuleResult(r.Error.Code, r.Error.Message))
 		}
 	}
 	if d.PolicyEvaluation != nil && (d.PolicyEvaluation.Status == GuardPolicyStatusIncomplete || d.PolicyEvaluation.Status == GuardPolicyStatusUnavailable) {
-		out = append(out, erroredGuardRuleResult("", "", "REMOTE_POLICY_UNAVAILABLE", "remote Guard policy was unavailable"))
+		out = append(out, erroredGuardRuleResult("REMOTE_POLICY_UNAVAILABLE", "remote Guard policy was unavailable"))
 	}
 	return out
 }
@@ -245,7 +247,7 @@ type GuardStringListMembershipResult struct {
 // "Failed open" describes an outcome of this decision, not the policy
 // configuration.
 func (d GuardDecision) HasFailedOpen() bool {
-	return d.Conclusion == ConclusionAllow && len(d.ErrorResults()) > 0
+	return d.Conclusion == ConclusionAllow && !d.requiredChecksCompleted && len(d.ErrorResults()) > 0
 }
 
 // Err returns the first per-rule ArcjetError carried by this decision, or nil
@@ -411,29 +413,18 @@ func (resp guardResponseWire) toGuardDecision() GuardDecision {
 	}
 }
 
-// guardErrorDecision synthesizes a fail-open ALLOW decision carrying a single
-// errored rule result. Used when the SDK cannot obtain a usable decision (no
-// network, empty or malformed response).
-//
-// The failure is surfaced as a rule-level error — not a top-level Warning — so
-// it travels the same channel as a server-reported rule evaluation error: a
-// degraded signal a fail-closed caller detects via HasFailedOpen()/
-// ErrorResults(), never a benign request-validation diagnostic.
+// guardErrorDecision denies when Guard cannot obtain a usable response.
 func guardErrorDecision(code, message string) GuardDecision {
 	return GuardDecision{
-		Conclusion: ConclusionAllow,
+		Conclusion: ConclusionDeny,
 		Reason:     ReasonError,
-		Results:    []GuardRuleResult{erroredGuardRuleResult("", "", code, message)},
+		Results:    []GuardRuleResult{erroredGuardRuleResult(code, message)},
 	}
 }
 
-// erroredGuardRuleResult builds the fail-open errored result for a rule (or
-// the decision itself) that could not be processed. ConfigID/InputID are set
-// when the failing rule is known, so rule-level correlation still works.
-func erroredGuardRuleResult(configID, inputID, code, message string) GuardRuleResult {
+// erroredGuardRuleResult describes an error without rule correlation.
+func erroredGuardRuleResult(code, message string) GuardRuleResult {
 	return GuardRuleResult{
-		ConfigID:   configID,
-		InputID:    inputID,
 		Conclusion: ConclusionAllow,
 		Reason:     ReasonError,
 		Error:      &ArcjetError{Code: code, Message: message},
@@ -479,6 +470,179 @@ func guardDecisionFromProto(resp *decidev2.GuardResponse) GuardDecision {
 		out.PolicyResults = append(out.PolicyResults, policyResultFromProto(p))
 	}
 	return out
+}
+
+func enforcedGuardDecision(resp *decidev2.GuardResponse, request *decidev2.GuardRequest) GuardDecision {
+	decision := guardDecisionFromProto(resp)
+	if decision.IsDenied() {
+		if resp.GetDecision().GetConclusion() != decidev2.GuardConclusion_GUARD_CONCLUSION_DENY {
+			decision.overridableUnavailable = !hasLocalLiveDenial(request)
+		}
+		return decision
+	}
+	if resp.GetDecision().GetId() == "" || resp.GetDecision().GetConclusion() != decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW {
+		failure := guardErrorDecision("NO_DECISION", "invalid Guard decision conclusion")
+		failure.overridableUnavailable = !hasLocalLiveDenial(request) && !hasReturnedDenial(decision)
+		return failure
+	}
+	if requiredGuardCheckIncomplete(decision, request.GetRuleSubmissions(), resp.GetDecision().GetRuleResults()) {
+		decision.overridableUnavailable = !hasLocalLiveDenial(request) && !hasReturnedDenial(decision)
+		decision.Conclusion, decision.Reason = ConclusionDeny, ReasonError
+		decision.Results = append(decision.Results, erroredGuardRuleResult("REQUIRED_RULE_INCOMPLETE", "A required Guard rule could not be evaluated"))
+	} else if decision.HasFailedOpen() {
+		decision.requiredChecksCompleted = true
+	}
+	return decision
+}
+
+func hasLocalLiveDenial(request *decidev2.GuardRequest) bool {
+	for _, submission := range request.GetRuleSubmissions() {
+		if submission.GetMode() == decidev2.GuardRuleMode_GUARD_RULE_MODE_DRY_RUN {
+			continue
+		}
+		rule := submission.GetRule()
+		if rule.GetLocalCustom().GetResultComputed().GetConclusion() == decidev2.GuardConclusion_GUARD_CONCLUSION_DENY ||
+			rule.GetLocalSensitiveInfo().GetResultComputed().GetConclusion() == decidev2.GuardConclusion_GUARD_CONCLUSION_DENY {
+			return true
+		}
+	}
+	return false
+}
+
+func hasReturnedDenial(decision GuardDecision) bool {
+	for _, rule := range decision.Results {
+		if rule.IsDenied() {
+			return true
+		}
+	}
+	for _, rule := range decision.PolicyResults {
+		if rule.Conclusion == ConclusionDeny {
+			return true
+		}
+	}
+	return false
+}
+
+// guardLabelRejected signals that the supplied policy label was invalid.
+const guardLabelRejected = "AJ1023"
+
+func guardPolicyIncomplete(decision GuardDecision) bool {
+	if policy := decision.PolicyEvaluation; policy != nil &&
+		(policy.RefreshRequired || policy.Status == GuardPolicyStatusUnavailable || policy.Status == GuardPolicyStatusIncomplete) {
+		return true
+	}
+	for _, warning := range decision.Warnings {
+		if warning.Code == guardLabelRejected {
+			return true
+		}
+	}
+	return false
+}
+
+func requiredGuardCheckIncomplete(decision GuardDecision, submissions []*decidev2.GuardRuleSubmission, results []*decidev2.GuardRuleResult) bool {
+	if guardPolicyIncomplete(decision) {
+		return true
+	}
+	type proofKey struct {
+		configID, inputID string
+		kind              decidev2.GuardRuleType
+	}
+	complete := make(map[proofKey]int)
+	denied := make(map[proofKey]bool)
+	dryRun := make(map[[2]string]bool)
+	for _, submission := range submissions {
+		if submission.GetMode() == decidev2.GuardRuleMode_GUARD_RULE_MODE_DRY_RUN {
+			dryRun[[2]string{submission.GetConfigId(), submission.GetInputId()}] = true
+		}
+	}
+	for _, result := range results {
+		id := [2]string{result.GetConfigId(), result.GetInputId()}
+		if result.GetError() != nil && !dryRun[id] {
+			return true
+		}
+		kind, verdict := guardResultVerdict(result)
+		if kind == result.GetType() &&
+			(result.GetMode() == decidev2.GuardRuleMode_GUARD_RULE_MODE_LIVE || result.GetMode() == decidev2.GuardRuleMode_GUARD_RULE_MODE_UNSPECIFIED) {
+			key := proofKey{id[0], id[1], kind}
+			switch verdict {
+			case decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW:
+				complete[key]++
+			case decidev2.GuardConclusion_GUARD_CONCLUSION_DENY:
+				denied[key] = true
+			case decidev2.GuardConclusion_GUARD_CONCLUSION_UNSPECIFIED:
+				// The result supplies no verdict.
+			}
+		}
+	}
+	for _, submission := range submissions {
+		if submission.GetMode() == decidev2.GuardRuleMode_GUARD_RULE_MODE_DRY_RUN {
+			continue
+		}
+		rule := submission.GetRule()
+		if localGuardCheckIncomplete(rule) {
+			return true
+		}
+		kind := guardSubmissionType(rule)
+		key := proofKey{submission.GetConfigId(), submission.GetInputId(), kind}
+		if kind == decidev2.GuardRuleType_GUARD_RULE_TYPE_UNSPECIFIED || complete[key] == 0 || denied[key] {
+			return true
+		}
+		complete[key]--
+	}
+	return false
+}
+
+func localGuardCheckIncomplete(rule *decidev2.GuardRule) bool {
+	switch local := rule.GetRule().(type) {
+	case *decidev2.GuardRule_LocalCustom:
+		return local.LocalCustom.GetResultComputed().GetConclusion() != decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW
+	case *decidev2.GuardRule_LocalSensitiveInfo:
+		return local.LocalSensitiveInfo.GetResultComputed().GetConclusion() != decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW
+	default:
+		return false
+	}
+}
+
+func guardSubmissionType(rule *decidev2.GuardRule) decidev2.GuardRuleType {
+	switch rule.GetRule().(type) {
+	case *decidev2.GuardRule_TokenBucket:
+		return decidev2.GuardRuleType_GUARD_RULE_TYPE_TOKEN_BUCKET
+	case *decidev2.GuardRule_FixedWindow:
+		return decidev2.GuardRuleType_GUARD_RULE_TYPE_FIXED_WINDOW
+	case *decidev2.GuardRule_SlidingWindow:
+		return decidev2.GuardRuleType_GUARD_RULE_TYPE_SLIDING_WINDOW
+	case *decidev2.GuardRule_DetectPromptInjection:
+		return decidev2.GuardRuleType_GUARD_RULE_TYPE_PROMPT_INJECTION
+	case *decidev2.GuardRule_ModerateContent:
+		return decidev2.GuardRuleType_GUARD_RULE_TYPE_MODERATE_CONTENT
+	case *decidev2.GuardRule_LocalSensitiveInfo:
+		return decidev2.GuardRuleType_GUARD_RULE_TYPE_LOCAL_SENSITIVE_INFO
+	case *decidev2.GuardRule_LocalCustom:
+		return decidev2.GuardRuleType_GUARD_RULE_TYPE_LOCAL_CUSTOM
+	default:
+		return decidev2.GuardRuleType_GUARD_RULE_TYPE_UNSPECIFIED
+	}
+}
+
+func guardResultVerdict(result *decidev2.GuardRuleResult) (decidev2.GuardRuleType, decidev2.GuardConclusion) {
+	switch r := result.GetResult().(type) {
+	case *decidev2.GuardRuleResult_TokenBucket:
+		return decidev2.GuardRuleType_GUARD_RULE_TYPE_TOKEN_BUCKET, r.TokenBucket.GetConclusion()
+	case *decidev2.GuardRuleResult_FixedWindow:
+		return decidev2.GuardRuleType_GUARD_RULE_TYPE_FIXED_WINDOW, r.FixedWindow.GetConclusion()
+	case *decidev2.GuardRuleResult_SlidingWindow:
+		return decidev2.GuardRuleType_GUARD_RULE_TYPE_SLIDING_WINDOW, r.SlidingWindow.GetConclusion()
+	case *decidev2.GuardRuleResult_PromptInjection:
+		return decidev2.GuardRuleType_GUARD_RULE_TYPE_PROMPT_INJECTION, r.PromptInjection.GetConclusion()
+	case *decidev2.GuardRuleResult_ModerateContent:
+		return decidev2.GuardRuleType_GUARD_RULE_TYPE_MODERATE_CONTENT, r.ModerateContent.GetConclusion()
+	case *decidev2.GuardRuleResult_LocalSensitiveInfo:
+		return decidev2.GuardRuleType_GUARD_RULE_TYPE_LOCAL_SENSITIVE_INFO, r.LocalSensitiveInfo.GetConclusion()
+	case *decidev2.GuardRuleResult_LocalCustom:
+		return decidev2.GuardRuleType_GUARD_RULE_TYPE_LOCAL_CUSTOM, r.LocalCustom.GetConclusion()
+	default:
+		return decidev2.GuardRuleType_GUARD_RULE_TYPE_UNSPECIFIED, decidev2.GuardConclusion_GUARD_CONCLUSION_UNSPECIFIED
+	}
 }
 
 func policyStatus(s decidev2.GuardPolicyStatus) GuardPolicyStatus {
