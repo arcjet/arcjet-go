@@ -133,29 +133,52 @@ type SensitiveInfoBackendLimiter interface {
 	MaxInputChars() int
 }
 
-// sensitiveInfoOversize describes input longer than a backend's declared
-// limit. It holds only the counts, never the text.
+// BundledSensitiveInfoMaxInputChars is the most characters (Unicode code
+// points, as [utf8.RuneCountInString] counts them, with each byte that is not
+// valid UTF-8 counted as one) the bundled analyzer scans in one call. Without a
+// [SensitiveInfoBackend], the [SensitiveInfo] and [GuardSensitiveInfo] rules
+// deny longer input without scanning it, as they do for a backend that
+// implements [SensitiveInfoBackendLimiter].
+//
+// The analyzer runs with a fixed memory cap. Text of one-character words
+// separated by spaces needs the most memory per character of any text
+// measured, and fails to scan past about 16.0 million characters; this limit
+// is half that.
+const BundledSensitiveInfoMaxInputChars = 8 << 20
+
+// sensitiveInfoOversize describes input longer than the limit of a backend or
+// of the bundled analyzer. It holds only the counts, never the text.
 type sensitiveInfoOversize struct {
-	chars int
-	limit int
+	chars   int
+	limit   int
+	bundled bool
 }
 
 // message is the error-reason text for an oversize denial. It does not include
 // the input.
 func (o sensitiveInfoOversize) message() string {
+	if o.bundled {
+		return fmt.Sprintf("sensitive info input of %d characters exceeds the bundled analyzer's limit of %d", o.chars, o.limit)
+	}
 	return fmt.Sprintf("sensitive info input of %d characters exceeds the backend limit of %d", o.chars, o.limit)
 }
 
-// checkSensitiveInfoLimit reports whether text is longer than backend's
-// declared limit, logging one warning with the counts (never the text) to log
-// when it is. A nil backend or one that does not implement
-// [SensitiveInfoBackendLimiter] has no limit.
+// checkSensitiveInfoLimit reports whether text is longer than the scan limit,
+// logging one warning with the counts (never the text) to log when it is.
+// Without a backend the limit is [BundledSensitiveInfoMaxInputChars]. A
+// backend that does not implement [SensitiveInfoBackendLimiter] has no limit.
 func checkSensitiveInfoLimit(log *slog.Logger, backend SensitiveInfoBackend, text string) (sensitiveInfoOversize, bool) {
-	limiter, ok := backend.(SensitiveInfoBackendLimiter)
-	if !ok {
-		return sensitiveInfoOversize{}, false
+	var limit int
+	bundled := backend == nil
+	if bundled {
+		limit = BundledSensitiveInfoMaxInputChars
+	} else {
+		limiter, ok := backend.(SensitiveInfoBackendLimiter)
+		if !ok {
+			return sensitiveInfoOversize{}, false
+		}
+		limit = limiter.MaxInputChars()
 	}
-	limit := limiter.MaxInputChars()
 	// A string has at least as many bytes as code points, so text no longer
 	// than the limit in bytes cannot exceed it.
 	if len(text) <= limit {
@@ -165,9 +188,14 @@ func checkSensitiveInfoLimit(log *slog.Logger, backend SensitiveInfoBackend, tex
 	if chars <= limit {
 		return sensitiveInfoOversize{}, false
 	}
-	log.Warn("arcjet: sensitive info input exceeds the backend limit; denying without scanning",
-		"characters", chars, "limit", limit)
-	return sensitiveInfoOversize{chars: chars, limit: limit}, true
+	if bundled {
+		log.Warn("arcjet: sensitive info input exceeds the bundled analyzer's limit; denying without scanning",
+			"characters", chars, "limit", limit)
+	} else {
+		log.Warn("arcjet: sensitive info input exceeds the backend limit; denying without scanning",
+			"characters", chars, "limit", limit)
+	}
+	return sensitiveInfoOversize{chars: chars, limit: limit, bundled: bundled}, true
 }
 
 // nativeSensitiveInfoTypes is the set of entity types the bundled WebAssembly

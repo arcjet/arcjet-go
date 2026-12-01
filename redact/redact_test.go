@@ -544,3 +544,25 @@ func TestRedactInvalidUTF8KeepsDetectingAndKeepsItsBytes(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactReturnsErrorForCancelledContext(t *testing.T) {
+	r, err := New(context.Background(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close(context.Background())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := r.Redact(ctx, "reach me at test@example.com"); err == nil {
+		t.Fatal("Redact with a cancelled context: err = nil, want an error")
+	}
+	// The cancelled call closed only its own instance.
+	redacted, _, err := r.Redact(context.Background(), "reach me at test@example.com")
+	if err != nil {
+		t.Fatalf("Redact after a cancelled call: %v", err)
+	}
+	if strings.Contains(redacted, "test@example.com") {
+		t.Fatalf("email not redacted after a cancelled call: %q", redacted)
+	}
+}

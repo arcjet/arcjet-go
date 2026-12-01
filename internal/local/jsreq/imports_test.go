@@ -9,23 +9,23 @@ func TestImportDefaults(t *testing.T) {
 	ctx := context.Background()
 
 	email := defaultEmailOverrides{}
-	if got := email.IsFreeEmail(ctx, "example.com"); got != Unknown {
-		t.Errorf("IsFreeEmail default = %v, want Unknown", got)
+	if got := email.IsFreeEmail(ctx, "example.com"); got != EmailValidatorOverridesValidatorResponseUnknown {
+		t.Errorf("IsFreeEmail default = %v, want unknown", got)
 	}
-	if got := email.IsDisposableEmail(ctx, "example.com"); got != Unknown {
-		t.Errorf("IsDisposableEmail default = %v, want Unknown", got)
+	if got := email.IsDisposableEmail(ctx, "example.com"); got != EmailValidatorOverridesValidatorResponseUnknown {
+		t.Errorf("IsDisposableEmail default = %v, want unknown", got)
 	}
-	if got := email.HasMxRecords(ctx, "example.com"); got != Unknown {
-		t.Errorf("HasMxRecords default = %v, want Unknown", got)
+	if got := email.HasMxRecords(ctx, "example.com"); got != EmailValidatorOverridesValidatorResponseUnknown {
+		t.Errorf("HasMxRecords default = %v, want unknown", got)
 	}
-	if got := email.HasGravatar(ctx, "user@example.com"); got != Unknown {
-		t.Errorf("HasGravatar default = %v, want Unknown", got)
+	if got := email.HasGravatar(ctx, "user@example.com"); got != EmailValidatorOverridesValidatorResponseUnknown {
+		t.Errorf("HasGravatar default = %v, want unknown", got)
 	}
 	if got := (defaultBotIdentifier{}).Detect(ctx, "{}"); got != nil {
 		t.Errorf("bot identifier default = %v, want nil", got)
 	}
-	if got := (defaultBotVerifier{}).Verify(ctx, "CURL", "192.0.2.1"); got != Unverifiable {
-		t.Errorf("bot verifier default = %v, want Unverifiable", got)
+	if got := (defaultBotVerifier{}).Verify(ctx, "CURL", "192.0.2.1"); got != VerifyBotValidatorResponseUnverifiable {
+		t.Errorf("bot verifier default = %v, want unverifiable", got)
 	}
 	if got := (defaultFilterOverrides{}).IpLookup(ctx, "192.0.2.1"); got != nil {
 		t.Errorf("ip-lookup default = %v, want nil", got)

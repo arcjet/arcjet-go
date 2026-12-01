@@ -32,20 +32,15 @@ func DetectCardNumbers(ctx context.Context, text string) (cards []DetectedSensit
 		return nil, err
 	}
 	defer release()
-	// The generated bindings panic on a guest trap or a failed allocation.
-	// Report that as an error, with no partial result.
-	defer func() {
-		if rec := recover(); rec != nil {
-			cards = nil
-			err = fmt.Errorf("arcjet: detect card numbers: %v", rec)
-		}
-	}()
 
 	// Invalid UTF-8 is scanned through a valid view, so it neither cuts the
 	// scan short nor shifts the offsets reported into text.
 	view := utf8view.New(text)
-	result := inst.DetectSensitiveInfo(ctx, view.Text,
+	result, err := inst.DetectSensitiveInfo(ctx, view.Text,
 		sensitiveInfoConfig(nil, []EntityType{SensitiveInfoCreditCardNumber}, false, 1))
+	if err != nil {
+		return nil, fmt.Errorf("arcjet: detect card numbers: %w", err)
+	}
 	for _, e := range detectedEntitiesFromWire(result.Denied) {
 		if e.IdentifiedType == SensitiveInfoCreditCardNumber {
 			cards = append(cards, DetectedSensitiveInfoEntity{

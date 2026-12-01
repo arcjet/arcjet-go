@@ -23,6 +23,7 @@ type testGuardHandler struct {
 	header          http.Header
 	resp            *decidev2.GuardResponse
 	guardResponses  []*decidev2.GuardResponse
+	respondGuard    func(*decidev2.GuardRequest, int) *decidev2.GuardResponse
 	guardErrors     []error
 	policyResponses []*decidev2.GetGuardPolicyResponse
 	guardCalls      int
@@ -63,6 +64,9 @@ func (h *testGuardHandler) Guard(ctx context.Context, req *connect.Request[decid
 	}
 	if h.errToReturn != nil {
 		return nil, h.errToReturn
+	}
+	if h.respondGuard != nil {
+		return connect.NewResponse(h.respondGuard(req.Msg, h.guardCalls)), nil
 	}
 	if len(h.guardResponses) >= h.guardCalls {
 		return connect.NewResponse(h.guardResponses[h.guardCalls-1]), nil
@@ -586,9 +590,18 @@ func TestGuardRefreshKeepsInitialDryRunSanitizationSticky(t *testing.T) {
 			projectedSensitiveInfoPolicy("rev-1", decidev2.GuardRuleMode_GUARD_RULE_MODE_DRY_RUN),
 			projectedSensitiveInfoPolicy("rev-2"),
 		},
-		guardResponses: []*decidev2.GuardResponse{
-			{Decision: &decidev2.GuardDecision{Id: "first", Conclusion: decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW, PolicyEvaluation: &decidev2.GuardPolicyEvaluation{RefreshRequired: true}}},
-			{Decision: &decidev2.GuardDecision{Id: "ordinary-retry", Conclusion: decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW}},
+		respondGuard: func(req *decidev2.GuardRequest, call int) *decidev2.GuardResponse {
+			if call == 1 {
+				return &decidev2.GuardResponse{Decision: &decidev2.GuardDecision{Id: "first", Conclusion: decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW, PolicyEvaluation: &decidev2.GuardPolicyEvaluation{RefreshRequired: true}}}
+			}
+			sub := req.GetRuleSubmissions()[0]
+			return &decidev2.GuardResponse{Decision: &decidev2.GuardDecision{
+				Id: "ordinary-retry", Conclusion: decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW,
+				RuleResults: []*decidev2.GuardRuleResult{{
+					ConfigId: sub.GetConfigId(), InputId: sub.GetInputId(), Type: decidev2.GuardRuleType_GUARD_RULE_TYPE_LOCAL_CUSTOM,
+					Result: &decidev2.GuardRuleResult_LocalCustom{LocalCustom: sub.GetRule().GetLocalCustom().GetResultComputed()},
+				}},
+			}}
 		},
 	}
 	client := newGuardTestClient(t, handler)
@@ -1271,11 +1284,57 @@ func TestGuardSensitiveInfoRejectsConflictingAllowDeny(t *testing.T) {
 	}
 }
 
-// TestGuardTransportFailureFailsOpenDecision verifies the Option C contract: a
-// transport failure (runtime degradation) returns BOTH a non-nil error AND a
-// usable fail-open ALLOW decision carrying a synthetic TRANSPORT_ERROR result,
-// so a caller that ignores err still has HasFailedOpen() report true.
-func TestGuardTransportFailureFailsOpenDecision(t *testing.T) {
+// A live result must prove the verdict for the submitted rule.
+func TestGuardRequiresExplicitVerdictOfSubmittedRuleType(t *testing.T) {
+	limit, err := GuardTokenBucket(GuardTokenBucketOptions{Mode: ModeLive, RefillRate: 1, Interval: time.Minute, Capacity: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fault := range []string{"none", "verdict", "type", "payload", "mode", "conflict"} {
+		t.Run(fault, func(t *testing.T) {
+			client := newGuardTestClient(t, &testGuardHandler{respondGuard: func(req *decidev2.GuardRequest, _ int) *decidev2.GuardResponse {
+				submission := req.GetRuleSubmissions()[0]
+				value := &decidev2.ResultTokenBucket{Conclusion: decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW}
+				proof := &decidev2.GuardRuleResult{
+					ConfigId: submission.GetConfigId(), InputId: submission.GetInputId(),
+					Type:   decidev2.GuardRuleType_GUARD_RULE_TYPE_TOKEN_BUCKET,
+					Result: &decidev2.GuardRuleResult_TokenBucket{TokenBucket: value},
+				}
+				switch fault {
+				case "verdict":
+					value.Conclusion = decidev2.GuardConclusion_GUARD_CONCLUSION_UNSPECIFIED
+				case "type":
+					proof.Type = decidev2.GuardRuleType_GUARD_RULE_TYPE_FIXED_WINDOW
+				case "payload":
+					proof.Result = &decidev2.GuardRuleResult_FixedWindow{FixedWindow: &decidev2.ResultFixedWindow{Conclusion: decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW}}
+				case "mode":
+					proof.Mode = decidev2.GuardRuleMode_GUARD_RULE_MODE_DRY_RUN
+				}
+				results := []*decidev2.GuardRuleResult{proof}
+				if fault == "conflict" {
+					results = append(results, &decidev2.GuardRuleResult{
+						ConfigId: proof.GetConfigId(), InputId: proof.GetInputId(), Type: proof.GetType(),
+						Result: &decidev2.GuardRuleResult_TokenBucket{TokenBucket: &decidev2.ResultTokenBucket{Conclusion: decidev2.GuardConclusion_GUARD_CONCLUSION_DENY}},
+					})
+				}
+				return &decidev2.GuardResponse{Decision: &decidev2.GuardDecision{
+					Id: "gdec_proof", Conclusion: decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW,
+					RuleResults: results,
+				}}
+			}})
+			decision, err := client.Guard(context.Background(), GuardRequest{Label: "proof.check", Rules: []GuardRuleInput{limit.Key("user", 1)}})
+			if err != nil || decision.IsAllowed() != (fault == "none") {
+				t.Fatalf("unexpected decision %v, error %v", decision, err)
+			}
+			if fault != "none" && (decision.Reason != ReasonError || len(decision.ErrorResults()) != 1 || decision.ErrorResults()[0].Error.Code != "REQUIRED_RULE_INCOMPLETE") {
+				t.Fatalf("expected an incomplete required rule, got %v", decision)
+			}
+		})
+	}
+}
+
+// The transport error accompanies a synthetic denial.
+func TestGuardTransportFailureDenies(t *testing.T) {
 	client := newGuardTestClient(t, &testGuardHandler{
 		errToReturn: connect.NewError(connect.CodeUnavailable, errors.New("upstream down")),
 	})
@@ -1290,14 +1349,13 @@ func TestGuardTransportFailureFailsOpenDecision(t *testing.T) {
 		Rules: []GuardRuleInput{tb.Key("user_1", 1)},
 	})
 	if err == nil {
-		t.Fatal("expected a transport error alongside the fail-open decision")
+		t.Fatal("expected a transport error alongside the denial")
 	}
-	// The decision is still usable and fail-open.
-	if !d.IsAllowed() {
-		t.Errorf("expected ALLOW (fail open), got %s", d.Conclusion)
+	if !d.IsDenied() {
+		t.Errorf("expected DENY, got %s", d.Conclusion)
 	}
-	if !d.HasFailedOpen() {
-		t.Error("transport failure should be marked failed-open")
+	if d.HasFailedOpen() {
+		t.Error("transport failure must not be marked failed-open")
 	}
 	errs := d.ErrorResults()
 	if len(errs) != 1 {

@@ -11,17 +11,15 @@ import (
 // OnGuardError selects what a helper does when policy could not be
 // evaluated: Guard returned an error, the decision failed open, or a Resolve
 // hook failed. The zero value is deny, so a policy literal that omits the
-// field fails closed. OnGuardErrorAllow covers availability only; a
-// misconfigured policy denies whatever it is set to. A DENY decision always
-// blocks regardless of this
-// setting.
+// field fails closed. OnGuardErrorAllow covers availability failures. Service
+// denials, known rule denials, and misconfigured policies still block.
 type OnGuardError int
 
 const (
 	// OnGuardErrorDeny blocks the action when policy was not evaluated.
 	OnGuardErrorDeny OnGuardError = iota
-	// OnGuardErrorAllow runs the action when policy was not evaluated and
-	// records the capture outcome as degraded.
+	// OnGuardErrorAllow can proceed after an unavailable SDK verdict or a resolver
+	// failure. A Guard service denial or a known rule denial still blocks.
 	OnGuardErrorAllow
 )
 
@@ -72,7 +70,7 @@ type GuardActionPolicy struct {
 	Metadata Metadata
 	// CorrelationID, when set, wins over the ID carried by the context.
 	CorrelationID string
-	// OnGuardError selects fail closed (the zero value) or fail open.
+	// OnGuardError controls whether eligible availability failures block the action.
 	OnGuardError OnGuardError
 }
 
@@ -100,7 +98,7 @@ func (e *GuardDeniedError) Error() string {
 
 // GuardUnavailableError is returned by GuardAction when policy could not be
 // evaluated and the policy fails closed. Err holds the error Guard or Resolve
-// returned, when there was one. Decision holds the fail-open decision Guard
+// returned, when there was one. Decision holds the SDK decision Guard
 // returned, when there was one. The Go client returns both on a transport
 // failure, so both fields can be set.
 type GuardUnavailableError struct {
@@ -156,11 +154,9 @@ func captureGuardOutcome(client *GuardClient, policy GuardActionPolicy, correlat
 // A nil fn returns *GuardUnavailableError wrapping ErrNilAction; Guard is not
 // called and no capture event is recorded. Otherwise, every call reaches
 // Guard, including with no rules, because the server selects remote policy
-// by the action label. A DENY decision returns a *GuardDeniedError without
-// running fn, regardless of policy.OnGuardError. An unevaluated policy
-// (Guard returned an error, the decision failed open, or Resolve failed)
-// returns a *GuardUnavailableError under the default OnGuardErrorDeny, or
-// runs fn under OnGuardErrorAllow.
+// by the action label. An enforcement denial returns *GuardDeniedError. An
+// unavailable decision returns *GuardUnavailableError by default. An explicit
+// OnGuardErrorAllow may proceed when the SDK could not obtain a verdict.
 //
 // Each call records one capture event named policy.Action whose metadata
 // "outcome" is "success", "degraded", "denied", "error", or "unavailable".
@@ -218,9 +214,8 @@ func GuardAction[T any](ctx context.Context, client *GuardClient, policy GuardAc
 		cancel()
 	}
 
-	// A DENY is a completed decision even when Guard also returned an error
-	// (a locally enforced denial whose reporting failed), so it wins.
-	if decision.IsDenied() {
+	// A completed enforcement denial wins even when reporting it failed.
+	if decision.IsDenied() && decision.Reason != ReasonError {
 		captureGuardOutcome(client, policy, correlationID, decision.ID, guardOutcomeDenied)
 		return zero, &GuardDeniedError{Action: policy.Action, Decision: decision, Err: guardErr}
 	}
@@ -234,8 +229,8 @@ func GuardAction[T any](ctx context.Context, client *GuardClient, policy GuardAc
 	misconfigured := guardCalled && errors.Is(guardErr, ErrGuardMisconfigured)
 
 	degraded := false
-	if guardErr != nil || !decision.IsAllowed() || decision.HasFailedOpen() {
-		if misconfigured || policy.OnGuardError != OnGuardErrorAllow {
+	if guardActionUnavailable(decision, guardErr) {
+		if (decision.IsDenied() && !decision.overridableUnavailable) || misconfigured || policy.OnGuardError != OnGuardErrorAllow {
 			captureGuardOutcome(client, policy, correlationID, decision.ID, guardOutcomeUnavailable)
 			unavailable := &GuardUnavailableError{Action: policy.Action, Err: guardErr}
 			// guardCalled alone is not enough: a programmer error (nil client,
@@ -262,4 +257,8 @@ func GuardAction[T any](ctx context.Context, client *GuardClient, policy GuardAc
 	}
 	captureGuardOutcome(client, policy, correlationID, decision.ID, outcome)
 	return out, nil
+}
+
+func guardActionUnavailable(decision GuardDecision, err error) bool {
+	return err != nil || !decision.IsAllowed() || decision.HasFailedOpen()
 }
