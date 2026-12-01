@@ -3,6 +3,7 @@ package arcjet
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -602,9 +603,12 @@ func (c *Client) ProtectDetails(ctx context.Context, details ProtectDetails, opt
 	localWarnings := warningsToProtoV1(warnings)
 	deferBotRules := c.hasSignedBotRule && hasSignatureInput(details.Headers)
 
-	if local := c.evaluateLocal(ctx, details, options, fingerprints, deferBotRules); local.liveDeny() {
+	local, failures := c.evaluateLocal(ctx, details, options, fingerprints, deferBotRules)
+	if local.liveDeny() {
 		c.reportLocal(ctx, details, rules, local.decision, metadataJSON, localWarnings)
-		return withProtectWarnings(decisionFromProto(local.decision), warnings), nil
+		// The Report carries the denying rule alone; the caller also sees any
+		// sensitive-info rule that failed before it.
+		return withProtectWarnings(withLocalFailures(decisionFromProto(local.decision), failures), warnings), nil
 	}
 
 	// c.characteristics is set once during NewClient / WithRule and never
@@ -631,7 +635,7 @@ func (c *Client) ProtectDetails(ctx context.Context, details ProtectDetails, opt
 		return withProtectWarnings(protectErrorDecision(err), warnings), err
 	}
 	c.cacheDecideResults(resp.Msg.GetDecision(), fingerprints, deferBotRules)
-	return withProtectWarnings(decisionFromProto(resp.Msg.GetDecision()), warnings), nil
+	return withProtectWarnings(withLocalFailures(decisionFromProto(resp.Msg.GetDecision()), failures), warnings), nil
 }
 
 // withProtectWarnings appends the SDK's own client-side warnings to a decision.
@@ -684,10 +688,13 @@ func (c *Client) ruleFingerprints(ctx context.Context, details ProtectDetails) [
 // per-rule cache around each call. Returns the first live DENY (cached or
 // fresh) so the caller can skip the Decide RPC and report just that
 // result, matching arcjet-js's protect() flow.
-func (c *Client) evaluateLocal(ctx context.Context, details ProtectDetails, options ProtectOptions, fingerprints []string, deferBotRules bool) *localDecision {
+// evaluateLocal runs the local rules in priority order and returns the first
+// live DENY, if any, and the sensitive-info rules that failed to scan before it.
+func (c *Client) evaluateLocal(ctx context.Context, details ProtectDetails, options ProtectOptions, fingerprints []string, deferBotRules bool) (*localDecision, []*sensitiveInfoScanError) {
 	if c.local == nil {
-		return nil
+		return nil, nil
 	}
+	var failures []*sensitiveInfoScanError
 	// A signature can establish a different bot identity than User-Agent.
 	// Bypass local bot detection and its cached denials when any configured bot
 	// policy can name a signer; Arcjet Cloud verifies the signature.
@@ -700,10 +707,13 @@ func (c *Client) evaluateLocal(ctx context.Context, details ProtectDetails, opti
 		if cached := c.cache.get(id, fingerprint); cached != nil {
 			// Cache only stores live DENY results, so a hit is always a
 			// live DENY — return it directly without running the rule.
-			return decisionFromRuleResult(cached)
+			return decisionFromRuleResult(cached), failures
 		}
 		decision, err := rule.evaluateLocal(ctx, details, options, c.local)
 		if err != nil {
+			if failure, ok := errors.AsType[*sensitiveInfoScanError](err); ok && failure != nil {
+				failures = append(failures, failure)
+			}
 			continue
 		}
 		if decision == nil {
@@ -716,10 +726,10 @@ func (c *Client) evaluateLocal(ctx context.Context, details ProtectDetails, opti
 			c.cache.set(id, fingerprint, results[0])
 		}
 		if decision.liveDeny() {
-			return decision
+			return decision, failures
 		}
 	}
-	return nil
+	return nil, failures
 }
 
 // cacheDecideResults stores rule results returned by the Decide RPC back

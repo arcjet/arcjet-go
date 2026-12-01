@@ -1076,6 +1076,25 @@ func TestWithRuleRejectsNil(t *testing.T) {
 	}
 }
 
+// A lookalike sensitive-info entity name fails when the rule is added, not
+// only when it is evaluated, where the error would skip the whole rule.
+func TestSensitiveInfoLookalikeRejectedAtBuild(t *testing.T) {
+	rule := SensitiveInfo(SensitiveInfoOptions{
+		Mode: ModeLive,
+		Deny: []EntityType{SensitiveInfoEmail, "EMAILS"},
+	})
+	if _, err := NewClient(Config{Key: "ajkey_test", Rules: []Rule{rule}}); !errors.Is(err, ErrUnsupportedEntityType) {
+		t.Fatalf("NewClient: expected ErrUnsupportedEntityType, got %v", err)
+	}
+	client, err := NewClient(Config{Key: "ajkey_test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.WithRule(rule); !errors.Is(err, ErrUnsupportedEntityType) {
+		t.Fatalf("WithRule: expected ErrUnsupportedEntityType, got %v", err)
+	}
+}
+
 func TestNewClientValidatesRulesEagerly(t *testing.T) {
 	_, err := NewClient(Config{Key: "ajkey_test", Rules: []Rule{
 		TokenBucket(TokenBucketOptions{}),

@@ -3,6 +3,7 @@ package arcjet
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -283,7 +284,19 @@ func (e *localEvaluator) detectSensitiveInfo(ctx context.Context, opts Sensitive
 	}
 	outcome, err := e.scanSensitiveInfo(ctx, protectOpts.SensitiveInfoValue, opts.Allow, opts.Deny, opts.Backend, opts.ContextWindowSize)
 	if err != nil {
-		return nil, err
+		// A dry-run rule enforces nothing, so its failure is reported like any
+		// other; only a live rule needs the known denials enforced.
+		if len(outcome.Denied) == 0 || normalizeMode(opts.Mode) != ModeLive {
+			return nil, err
+		}
+		// The scan failed part way: deny what it found, with the failure as
+		// the reason, so it is reported without letting a known denial through.
+		// The message is fixed: the decision is reported to Arcjet, and a
+		// backend's error can quote the scanned value.
+		reason := &decidev1.Reason{Reason: &decidev1.Reason_Error{
+			Error: &decidev1.ErrorReason{Message: sensitiveInfoFailureMessage},
+		}}
+		return localDeny("local_sensitive_info", opts.Mode, 0, reason), nil
 	}
 	if len(outcome.Denied) == 0 {
 		return nil, nil
@@ -295,6 +308,52 @@ func (e *localEvaluator) detectSensitiveInfo(ctx context.Context, opts Sensitive
 		},
 	}}
 	return localDeny("local_sensitive_info", opts.Mode, 0, reason), nil
+}
+
+// sensitiveInfoFailureMessage reports a failed sensitive-info scan. It is fixed
+// because a backend's error can quote the scanned value.
+const sensitiveInfoFailureMessage = "local sensitive info detection failed"
+
+// sensitiveInfoScanError is a SensitiveInfo rule that could not scan the value.
+// The value is never sent to Arcjet, so the server cannot detect what the
+// local scan missed; Protect still fails open, but reports the failure on the
+// decision rather than return a clean allow.
+type sensitiveInfoScanError struct {
+	mode Mode
+	err  error
+}
+
+func (f *sensitiveInfoScanError) Error() string { return f.err.Error() }
+func (f *sensitiveInfoScanError) Unwrap() error { return f.err }
+
+// ruleResult is the ERROR result reported for the failed rule. The message is
+// fixed: a backend's error can quote the scanned value.
+func (f *sensitiveInfoScanError) ruleResult() RuleResult {
+	state := RuleStateRun
+	if normalizeMode(f.mode) != ModeLive {
+		state = RuleStateDryRun
+	}
+	return RuleResult{
+		State:      state,
+		Conclusion: ConclusionError,
+		Reason:     Reason{Type: ReasonError, Message: sensitiveInfoFailureMessage},
+	}
+}
+
+// withLocalFailures reports local sensitive-info failures on a decision. A
+// live failure turns an ALLOW into an ERROR, which [Decision.IsAllowed] still
+// treats as allowed, so the caller sees [Decision.IsErrored] instead of a clean
+// allow. A dry-run failure is only listed in the results.
+func withLocalFailures(d Decision, failures []*sensitiveInfoScanError) Decision {
+	for _, f := range failures {
+		result := f.ruleResult()
+		d.Results = append(d.Results, result)
+		if result.State == RuleStateRun && d.Conclusion == ConclusionAllow {
+			d.Conclusion = ConclusionError
+			d.Reason = result.Reason
+		}
+	}
+	return d
 }
 
 // detectedEntity is the backend-agnostic shape of one identified entity, used
@@ -415,6 +474,14 @@ func scanSensitiveInfoBackend(ctx context.Context, text string, allow, deny []En
 	}
 	result, err := backend.Detect(ctx, backendContext(), text, backendEntities(allow, deny), opts)
 	if err != nil {
+		// A scan that failed part way still reports what it denied, alongside
+		// the error, so callers can deny those as well as report the failure.
+		if incomplete, ok := errors.AsType[*SensitiveInfoIncompleteScanError](err); ok && incomplete != nil {
+			return sensitiveInfoOutcome{
+				Denied:    detectedEntitiesFromBackend(incomplete.Denied),
+				ElapsedMs: safeUint64FromInt64(time.Since(start).Milliseconds()),
+			}, err
+		}
 		return sensitiveInfoOutcome{}, err
 	}
 	return sensitiveInfoOutcome{

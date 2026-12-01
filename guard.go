@@ -1003,8 +1003,16 @@ type GuardSensitiveInfoOptions struct {
 	// rejected rather than defaulting to DRY_RUN.
 	Mode Mode
 	// Allow lists entity types allowed in scanned text.
+	//
+	// A name in Allow or Deny that is not built in but looks like a built-in
+	// type is rejected, even with Detect or a backend that declares it: equal
+	// to one with case and punctuation ignored or, at five or more letters and
+	// digits, a prefix of one or one edit away ("EMAILS", "credit-card",
+	// "STREET"). Rename an intentional lookalike in both this list and the
+	// detector or backend that reports it.
 	Allow []EntityType
-	// Deny lists entity types denied in scanned text.
+	// Deny lists entity types denied in scanned text. Names are checked as for
+	// Allow.
 	Deny []EntityType
 	// Backend is the detection engine for this rule. Set it to a backend from
 	// github.com/arcjet/arcjet-go/sensitiveinfo/rampart (created once with
@@ -1123,11 +1131,17 @@ func (r *GuardSensitiveInfoRule) Text(text string) GuardRuleInput {
 			return r.base.submission(map[string]any{"localSensitiveInfo": payload}), nil
 		}
 		outcome, err := eval.scanSensitiveInfo(ctx, text, allow, deny, backend, 0)
+		if err != nil && len(outcome.Denied) > 0 {
+			// The scan failed part way: deny what it found and log the
+			// failure, rather than report an error the server fails open on.
+			eval.logger().Warn("arcjet: sensitive info scan incomplete; denying what it found")
+			err = nil
+		}
 		if err != nil {
 			// The message is fixed because a scan error can carry the scanned
 			// text: a custom detect callback's panic message is returned in the
 			// guest's error, and a backend's error is its own to word.
-			payload["resultError"] = map[string]any{"message": "local sensitive info scan failed", "code": "AJ1200"}
+			payload["resultError"] = map[string]any{"message": sensitiveInfoFailureMessage, "code": "AJ1200"}
 			// Fail open: the scan error is reported to Arcjet via resultError in
 			// the submission, so the Guard call proceeds rather than erroring.
 			return r.base.submission(map[string]any{"localSensitiveInfo": payload}), nil //nolint:nilerr // fail open (see above)

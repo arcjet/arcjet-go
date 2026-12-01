@@ -393,7 +393,7 @@ func (r *remotePolicyRuntime) localResult(ctx context.Context, policy *decidev2.
 		return result
 	}
 	outcome, err := r.local.scanSensitiveInfo(ctx, text, allow, deny, r.backend, 0)
-	if err != nil {
+	if err != nil && len(outcome.Denied) == 0 {
 		result.Result = &decidev2.GuardLocalPolicyResult_Error{Error: &decidev2.ResultError{Code: "LOCAL_POLICY_ERROR", Message: "local policy evaluation failed"}}
 		return result
 	}
@@ -410,6 +410,14 @@ func (r *remotePolicyRuntime) localResult(ctx context.Context, policy *decidev2.
 			deniedTypes = append(deniedTypes, string(entity.IdentifiedType))
 			seen[entity.IdentifiedType] = struct{}{}
 		}
+	}
+	if err != nil {
+		if len(entities) == 0 {
+			result.Result = &decidev2.GuardLocalPolicyResult_Error{Error: &decidev2.ResultError{Code: "LOCAL_POLICY_ERROR", Message: "local policy evaluation failed"}}
+			return result
+		}
+		// The scan failed part way: deny what it found and log the failure.
+		r.local.logger().Warn("arcjet: sensitive info scan incomplete; denying what it found")
 	}
 	conclusion := decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW
 	if len(entities) > 0 {

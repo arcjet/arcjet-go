@@ -125,6 +125,15 @@ func (d *captureDelivery) flush(ctx context.Context) {
 	d.ensureWorkerLocked()
 	d.cond.Broadcast()
 
+	// Wake the wait below when ctx is cancelled: nothing else is bound to,
+	// and a Signal from capture can wake the worker instead.
+	stop := context.AfterFunc(ctx, func() {
+		d.mu.Lock()
+		d.cond.Broadcast()
+		d.mu.Unlock()
+	})
+	defer stop()
+
 	deadline, hasDeadline := ctx.Deadline()
 	for d.outstanding > 0 {
 		if ctx.Err() != nil {

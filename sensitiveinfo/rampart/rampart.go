@@ -27,7 +27,9 @@ package rampart
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sort"
 	"unicode/utf8"
 
 	arcjet "github.com/arcjet/arcjet-go"
@@ -75,10 +77,14 @@ type Options struct {
 	MaxInputChars int
 
 	// Recognizers are the deterministic recognizers run alongside the model
-	// for structured, validatable types (email, URL, IP, phone, SSN, cards).
-	// Nil uses [DefaultRecognizers]; an empty (non-nil) slice runs the model
-	// alone. Recognizer results take precedence over the model on overlapping
-	// text. This is the supported extension point for custom detection — the
+	// for structured, validatable types (email, URL, IP, phone, SSN).
+	// Nil uses [DefaultRecognizers]; an empty (non-nil) slice disables them,
+	// and the model and card detection still run. Recognizer results take
+	// precedence over the model on overlapping text.
+	//
+	// Card numbers are always detected with [arcjet.DetectCardNumbers],
+	// whatever recognizers are configured, and a recognizer's card labels are
+	// ignored. This is the supported extension point for custom detection — the
 	// rule's token-based Detect callback is ignored by this backend.
 	Recognizers []Recognizer
 }
@@ -192,16 +198,18 @@ func (b *backend) Detect(
 		value = truncateChars(value, b.maxInputChars)
 	}
 
-	modelSpans, err := b.runner.run(ctx, value)
-	if err != nil {
-		// Context cancelled/expired mid-scan: surface the error (the SDK fails
-		// open) rather than return a result computed from a partial scan.
-		return arcjet.SensitiveInfoResult{}, err
+	// Each scanner runs whatever another returns, so one that fails cannot
+	// discard what the others found.
+	modelSpans, modelErr := b.runner.run(ctx, value)
+	if modelErr != nil {
+		modelSpans = nil
 	}
 	recognizerSpans := RunRecognizers(value, b.recognizers)
-
-	// Recognizers take precedence over the model on overlapping text.
-	merged := mergeSpans([][]DetectedSpan{recognizerSpans, modelSpans})
+	cards, cardErr := detectCardNumbers(ctx, value)
+	if cardErr != nil {
+		cards = nil
+	}
+	merged := mergeWithCards(cards, recognizerSpans, modelSpans)
 
 	listed := make(map[arcjet.EntityType]struct{}, len(entities.Entities))
 	for _, e := range entities.Entities {
@@ -227,5 +235,68 @@ func (b *backend) Detect(
 			result.Allowed = append(result.Allowed, entity)
 		}
 	}
+	// Without the card scan the result is incomplete, so the failure is always
+	// reported, never a clean result. It carries what the rest of the scan
+	// denied, which the rule still enforces.
+	if modelErr != nil || cardErr != nil {
+		var failures []error
+		if modelErr != nil {
+			failures = append(failures, fmt.Errorf("model failed: %w", modelErr))
+		}
+		if cardErr != nil {
+			failures = append(failures, fmt.Errorf("card detection failed: %w", cardErr))
+		}
+		return arcjet.SensitiveInfoResult{}, &arcjet.SensitiveInfoIncompleteScanError{
+			Denied: result.Denied,
+			Err:    errors.Join(failures...),
+		}
+	}
 	return result, nil
+}
+
+// detectCardNumbers finds card numbers; a variable so tests can make it fail.
+var detectCardNumbers = arcjet.DetectCardNumbers
+
+// mergeWithCards combines the card numbers from [arcjet.DetectCardNumbers]
+// with the recognizer and model spans. Card numbers come from Arcjet's card
+// detection alone, the same definition the bundled analyzer and the server
+// use, so the model's and the recognizers' own card labels are ignored. Cards are kept apart from
+// the merge, where a longer overlapping span would otherwise replace them, and
+// a span that lies within a card names the same digits, so it is dropped.
+// Recognizers take precedence over the model on overlapping text.
+func mergeWithCards(cards []arcjet.DetectedSensitiveInfoEntity, recognizerSpans, modelSpans []DetectedSpan) []DetectedSpan {
+	cardSpans := make([]DetectedSpan, 0, len(cards))
+	for _, c := range cards {
+		cardSpans = append(cardSpans, DetectedSpan{Start: c.Start, End: c.End, Type: c.Type})
+	}
+	withinCard := func(span DetectedSpan) bool {
+		for _, c := range cardSpans {
+			if c.Start <= span.Start && span.End <= c.End {
+				return true
+			}
+		}
+		return false
+	}
+	keep := func(spans []DetectedSpan) []DetectedSpan {
+		out := make([]DetectedSpan, 0, len(spans))
+		for _, span := range spans {
+			if span.Type == arcjet.SensitiveInfoCreditCardNumber || withinCard(span) {
+				continue
+			}
+			out = append(out, span)
+		}
+		return out
+	}
+
+	others := mergeSpans([][]DetectedSpan{keep(recognizerSpans), keep(modelSpans)})
+	merged := make([]DetectedSpan, 0, len(cardSpans)+len(others))
+	merged = append(merged, cardSpans...)
+	merged = append(merged, others...)
+	sort.SliceStable(merged, func(i, j int) bool {
+		if merged[i].Start != merged[j].Start {
+			return merged[i].Start < merged[j].Start
+		}
+		return merged[i].End < merged[j].End
+	})
+	return merged
 }
