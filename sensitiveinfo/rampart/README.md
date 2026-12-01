@@ -64,7 +64,10 @@ The NER model detects: `GIVEN_NAME`, `SURNAME`, `EMAIL`, `PHONE_NUMBER`, `URL`,
 `TAX_ID`, `BANK_ACCOUNT`, `ROUTING_NUMBER`, `GOVERNMENT_ID`, `PASSPORT`,
 `DRIVERS_LICENSE`, `BUILDING_NUMBER`, `STREET_NAME`, `SECONDARY_ADDRESS`,
 `CITY`, `STATE`, `ZIP_CODE`. Deterministic recognizers additionally cover
-`EMAIL`, `URL`, `IP_ADDRESS`, `SSN`, and `CREDIT_CARD_NUMBER`. Phone numbers are
+`EMAIL`, `URL`, `IP_ADDRESS`, `SSN`, and `CREDIT_CARD_NUMBER`. Labelled
+candidates cover 6–17 digit bank accounts, checksum-valid ABA routing numbers,
+numbered apartment or suite units, and named US states in a state field.
+These preserve exact spans; a checksum does not prove issuance. Phone numbers are
 left to the model because their digit shape overlaps with financial and
 government identifiers (recognizer results take precedence over the model on
 overlapping text).

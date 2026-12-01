@@ -12,6 +12,7 @@ package rampart
 
 import (
 	"regexp"
+	"strings"
 
 	arcjet "github.com/arcjet/arcjet-go"
 )
@@ -83,7 +84,12 @@ var (
 			`[A-Fa-f0-9]{1,4}:(?::[A-Fa-f0-9]{1,4}){1,6}|` +
 			`:(?::[A-Fa-f0-9]{1,4}){1,7}` +
 			`)(?:[^:.\w]|$)`)
-	ssnPattern = regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)
+	ssnPattern              = regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)
+	bankAccountPattern      = regexp.MustCompile(`(?i)\b(?:bank\s+account|account\s+number)\s*(?::|#|is)\s*([0-9]{6,17})\b`)
+	routingNumberPattern    = regexp.MustCompile(`(?i)\b(?:ABA\s+)?routing\s+(?:number|no\.?)\s*(?::|#|is)\s*([0-9]{9})\b`)
+	secondaryAddressPattern = regexp.MustCompile(`(?i)\b(?:apartment|apt\.?|suite|ste\.?|unit)(?:\s*#\s*|\s+)[A-Za-z]{0,3}-?[0-9][A-Za-z0-9-]{0,10}\b`)
+	statePattern            = regexp.MustCompile(`(?i)\b(?:mailing|shipping|billing|home)?\s*state\s*:\s*([A-Za-z]+(?:\s+[A-Za-z]+)?)\b`)
+	stateNames              = makeStateNames()
 	// Candidate card numbers: 13-19 digits, optionally split by spaces or dashes.
 	creditCardPattern = regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`)
 	cardSepPattern    = regexp.MustCompile(`[ -]`)
@@ -163,6 +169,78 @@ func IPAddressRecognizer(value string) []DetectedSpan {
 // SSNRecognizer is the US Social Security Number recognizer (dashed form).
 func SSNRecognizer(value string) []DetectedSpan {
 	return matchAll(value, ssnPattern, arcjet.SensitiveInfoSSN)
+}
+
+func labelledValues(value string, pattern *regexp.Regexp, entityType arcjet.EntityType, valid func(string) bool) []DetectedSpan {
+	var spans []DetectedSpan
+	for _, match := range pattern.FindAllStringSubmatchIndex(value, -1) {
+		start, end := match[2], match[3]
+		if start >= 0 && valid(value[start:end]) {
+			spans = append(spans, DetectedSpan{Start: start, End: end, Type: entityType})
+		}
+	}
+	return spans
+}
+
+// BankAccountRecognizer extracts a shaped account candidate when its label supplies the type.
+func BankAccountRecognizer(value string) []DetectedSpan {
+	return labelledValues(value, bankAccountPattern, arcjet.SensitiveInfoBankAccount, func(string) bool { return true })
+}
+
+func abaChecksum(candidate string) bool {
+	if candidate == "000000000" {
+		return false
+	}
+	sum := 0
+	for i, char := range []byte(candidate) {
+		weight := [3]int{3, 7, 1}[i%3]
+		sum += weight * int(char-'0')
+	}
+	return sum%10 == 0
+}
+
+// RoutingNumberRecognizer extracts a labelled nine-digit ABA candidate with a valid checksum.
+func RoutingNumberRecognizer(value string) []DetectedSpan {
+	return labelledValues(value, routingNumberPattern, arcjet.SensitiveInfoRoutingNumber, abaChecksum)
+}
+
+// SecondaryAddressRecognizer keeps a unit designator and number in one candidate.
+func SecondaryAddressRecognizer(value string) []DetectedSpan {
+	return matchAll(value, secondaryAddressPattern, arcjet.SensitiveInfoSecondaryAddress)
+}
+
+func makeStateNames() map[string]struct{} {
+	names := strings.Fields(`alabama alaska arizona arkansas california colorado connecticut delaware florida georgia
+		hawaii idaho illinois indiana iowa kansas kentucky louisiana maine maryland massachusetts
+		michigan minnesota mississippi missouri montana nebraska nevada ohio oklahoma oregon
+		pennsylvania tennessee texas utah vermont virginia washington wisconsin wyoming`)
+	names = append(names, "new hampshire", "new jersey", "new mexico", "new york", "north carolina", "north dakota",
+		"rhode island", "south carolina", "south dakota", "west virginia")
+	result := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		result[name] = struct{}{}
+	}
+	return result
+}
+
+// StateRecognizer extracts a named US state from an explicit state field.
+func StateRecognizer(value string) []DetectedSpan {
+	var spans []DetectedSpan
+	for _, match := range statePattern.FindAllStringSubmatchIndex(value, -1) {
+		start, end := match[2], match[3]
+		if start < 0 {
+			continue
+		}
+		candidate := value[start:end]
+		normalized := strings.Join(strings.Fields(strings.ToLower(candidate)), " ")
+		if _, ok := stateNames[normalized]; !ok {
+			candidate = strings.Fields(candidate)[0]
+		}
+		if _, ok := stateNames[strings.Join(strings.Fields(strings.ToLower(candidate)), " ")]; ok {
+			spans = append(spans, DetectedSpan{Start: start, End: start + len(candidate), Type: arcjet.SensitiveInfoState})
+		}
+	}
+	return spans
 }
 
 // --- Phone number validation -------------------------------------------------
@@ -435,6 +513,10 @@ var DefaultRecognizers = []Recognizer{
 	EmailRecognizer,
 	URLRecognizer,
 	IPAddressRecognizer,
+	BankAccountRecognizer,
+	RoutingNumberRecognizer,
+	SecondaryAddressRecognizer,
+	StateRecognizer,
 }
 
 // RunRecognizers runs a list of recognizers over value and collects every span,
