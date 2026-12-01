@@ -739,3 +739,45 @@ func TestLocalFingerprintScalesWithCookieAndHeaderCount(t *testing.T) {
 		t.Fatalf("fingerprint of %d cookies and %d headers took %v, want under 1s", n, n, elapsed)
 	}
 }
+
+// TestScanSensitiveInfoInvalidUTF8 covers text that is not valid UTF-8, which
+// the guest refuses: the scan decodes it as Latin-1 and reports offsets into
+// the caller's original text.
+func TestScanSensitiveInfoInvalidUTF8(t *testing.T) {
+	evaluator, err := newLocalEvaluator(context.Background(), []Rule{
+		SensitiveInfo(SensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{SensitiveInfoEmail}}),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer evaluator.close(context.Background())
+
+	tests := []struct {
+		name string
+		text string
+		want []string
+	}{
+		{"invalid byte after the entity", "reach me at alice@example.com \xff", []string{"alice@example.com"}},
+		{"invalid byte before the entity", "\xffreach me at alice@example.com", []string{"alice@example.com"}},
+		{"valid multi-byte runes beside an invalid byte", "é\xff日本 alice@example.com", []string{"alice@example.com"}},
+		{"entities on both sides of invalid bytes", "bob@example.com \xfe\xff\x80 é alice@example.com", []string{"bob@example.com", "alice@example.com"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			outcome, err := evaluator.scanSensitiveInfo(context.Background(), tt.text, nil, []EntityType{SensitiveInfoEmail}, nil, 0)
+			if err != nil {
+				t.Fatalf("scanSensitiveInfo: %v", err)
+			}
+			got := make([]string, 0, len(outcome.Denied))
+			for _, e := range outcome.Denied {
+				if e.Start > e.End || int(e.End) > len(tt.text) {
+					t.Fatalf("entity span [%d, %d) is outside the %d-byte text", e.Start, e.End, len(tt.text))
+				}
+				got = append(got, tt.text[e.Start:e.End])
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("denied entities sliced from the original text = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

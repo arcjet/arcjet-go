@@ -1,12 +1,15 @@
 package arcjet
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/arcjet/arcjet-go/internal/local/jsreq"
 	decidev1 "github.com/arcjet/arcjet-go/internal/proto/decide/v1alpha1"
@@ -313,16 +316,57 @@ func (e *localEvaluator) scanSensitiveInfo(ctx context.Context, text string, all
 	}
 	defer release()
 
+	// The guest refuses a string that is not valid UTF-8, and every caller
+	// fails open on a scan error, so one stray byte would hide every entity in
+	// the text. Scan the Latin-1 decoding instead, as withValidUTF8 does for
+	// request details, and map the offsets back to the caller's text.
+	scanned := text
+	decoded := !utf8.ValidString(text)
+	if decoded {
+		scanned = latin1IfInvalidUTF8(text)
+	}
+
 	start := time.Now()
-	result, err := inst.DetectSensitiveInfo(ctx, text, sensitiveInfoConfig(allow, deny, e.hasCustomDetect(), windowSize))
+	result, err := inst.DetectSensitiveInfo(ctx, scanned, sensitiveInfoConfig(allow, deny, e.hasCustomDetect(), windowSize))
 	if err != nil {
 		return sensitiveInfoOutcome{}, err
 	}
-	return sensitiveInfoOutcome{
+	outcome := sensitiveInfoOutcome{
 		Allowed:   detectedEntitiesFromWire(result.Allowed),
 		Denied:    detectedEntitiesFromWire(result.Denied),
 		ElapsedMs: safeUint64FromInt64(time.Since(start).Milliseconds()),
-	}, nil
+	}
+	if decoded {
+		latin1OffsetsToOriginal(scanned, outcome.Allowed, outcome.Denied)
+	}
+	return outcome, nil
+}
+
+// latin1OffsetsToOriginal rewrites the byte offsets of entities found in
+// decoded, the Latin-1 decoding of a string that is not valid UTF-8, into byte
+// offsets in that original string. Latin-1 decoding turns each original byte
+// into one rune, and the guest reports offsets on rune boundaries, so an
+// offset's original position is the number of runes before it in decoded.
+func latin1OffsetsToOriginal(decoded string, groups ...[]detectedEntity) {
+	var offsets []*uint32
+	for _, entities := range groups {
+		for i := range entities {
+			offsets = append(offsets, &entities[i].Start, &entities[i].End)
+		}
+	}
+	// Sorting lets one pass over decoded convert every offset.
+	slices.SortFunc(offsets, func(a, b *uint32) int { return cmp.Compare(*a, *b) })
+	pos := 0
+	var runes uint32
+	for _, offset := range offsets {
+		target := int(*offset)
+		for pos < target && pos < len(decoded) {
+			_, size := utf8.DecodeRuneInString(decoded[pos:])
+			pos += size
+			runes++
+		}
+		*offset = runes
+	}
 }
 
 // scanSensitiveInfoBackend dispatches detection to a pluggable backend,
