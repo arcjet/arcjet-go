@@ -87,7 +87,7 @@ var (
 	ssnPattern              = regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)
 	bankAccountPattern      = regexp.MustCompile(`(?i)\b(?:bank\s+account|account\s+number)\s*(?::|#|is)\s*([0-9]{6,17})\b`)
 	routingNumberPattern    = regexp.MustCompile(`(?i)\b(?:ABA\s+)?routing\s+(?:number|no\.?)\s*(?::|#|is)\s*([0-9]{9})\b`)
-	secondaryAddressPattern = regexp.MustCompile(`(?i)\b(?:apartment|apt\.?|suite|ste\.?|unit)\s*#?\s*[A-Za-z0-9-]*[0-9][A-Za-z0-9-]*\b`)
+	secondaryAddressPattern = regexp.MustCompile(`(?i)\b(?:apartment|apt\.?|suite|ste\.?|unit)(?:\s*#\s*|\s+)[A-Za-z]{0,3}-?[0-9][A-Za-z0-9-]{0,10}\b`)
 	statePattern            = regexp.MustCompile(`(?i)\b(?:mailing|shipping|billing|home)?\s*state\s*:\s*([A-Za-z]+(?:\s+[A-Za-z]+)?)\b`)
 	stateNames              = makeStateNames()
 	// Candidate card numbers: 13-19 digits, optionally split by spaces or dashes.
@@ -232,10 +232,11 @@ func StateRecognizer(value string) []DetectedSpan {
 			continue
 		}
 		candidate := value[start:end]
-		if _, ok := stateNames[strings.ToLower(candidate)]; !ok {
+		normalized := strings.Join(strings.Fields(strings.ToLower(candidate)), " ")
+		if _, ok := stateNames[normalized]; !ok {
 			candidate = strings.Fields(candidate)[0]
 		}
-		if _, ok := stateNames[strings.ToLower(candidate)]; ok {
+		if _, ok := stateNames[strings.Join(strings.Fields(strings.ToLower(candidate)), " ")]; ok {
 			spans = append(spans, DetectedSpan{Start: start, End: start + len(candidate), Type: arcjet.SensitiveInfoState})
 		}
 	}

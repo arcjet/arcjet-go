@@ -2,7 +2,9 @@ package rampart
 
 import (
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	arcjet "github.com/arcjet/arcjet-go"
 )
@@ -384,8 +386,11 @@ func TestLabelledStructuredCandidates(t *testing.T) {
 		{RoutingNumberRecognizer, "ABA routing number: 310000004", "310000004"},
 		{SecondaryAddressRecognizer, "Billing address: Unit 51C", "Unit 51C"},
 		{SecondaryAddressRecognizer, "Delivery address: Apartment 27", "Apartment 27"},
+		{SecondaryAddressRecognizer, "Suite #4B", "Suite #4B"},
+		{SecondaryAddressRecognizer, "Apt. 12-A", "Apt. 12-A"},
 		{StateRecognizer, "Billing state: Oregon in a form", "Oregon"},
 		{StateRecognizer, "Home state: New Jersey in a form", "New Jersey"},
+		{StateRecognizer, "State: New\nYork", "New\nYork"},
 	}
 	for _, tc := range cases {
 		spans := tc.recognizer(tc.value)
@@ -401,12 +406,28 @@ func TestLabelledStructuredCandidates(t *testing.T) {
 		{RoutingNumberRecognizer, "Routing number: 120000004"},
 		{SecondaryAddressRecognizer, "Mailing address: no unit"},
 		{SecondaryAddressRecognizer, "Suite unknown"},
+		{SecondaryAddressRecognizer, "step1"},
+		{SecondaryAddressRecognizer, "Steam64"},
+		{SecondaryAddressRecognizer, "stereo3"},
+		{SecondaryAddressRecognizer, "unity3d"},
+		{SecondaryAddressRecognizer, "unittest2"},
 		{StateRecognizer, "Mailing state: unknown"},
 		{BankAccountRecognizer, "Bank account: none"},
 	} {
 		if got := tc.recognizer(tc.value); len(got) != 0 {
 			t.Errorf("%q: unexpected %+v", tc.value, got)
 		}
+	}
+}
+
+func TestSecondaryAddressRecognizerLongDigitFreeToken(t *testing.T) {
+	value := strings.Repeat("ste-", 25_000)
+	start := time.Now()
+	if got := SecondaryAddressRecognizer(value); len(got) != 0 {
+		t.Fatalf("unexpected matches in digit-free token: %+v", got)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("digit-free token took %v", elapsed)
 	}
 }
 
