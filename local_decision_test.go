@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/arcjet/arcjet-go/internal/local/jsreq"
 )
@@ -741,8 +742,8 @@ func TestLocalFingerprintScalesWithCookieAndHeaderCount(t *testing.T) {
 }
 
 // TestScanSensitiveInfoInvalidUTF8 covers text that is not valid UTF-8, which
-// the guest refuses: the scan decodes it as Latin-1 and reports offsets into
-// the caller's original text.
+// the guest refuses: the scan transcodes the invalid bytes and reports offsets
+// into the caller's original text.
 func TestScanSensitiveInfoInvalidUTF8(t *testing.T) {
 	evaluator, err := newLocalEvaluator(context.Background(), []Rule{
 		SensitiveInfo(SensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{SensitiveInfoEmail}}),
@@ -779,5 +780,71 @@ func TestScanSensitiveInfoInvalidUTF8(t *testing.T) {
 				t.Fatalf("denied entities sliced from the original text = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// Only the bytes that are not valid UTF-8 are transcoded: valid runes reach
+// the guest unchanged, and the guest sees exactly as many characters as
+// utf8.RuneCountInString counts, which is what the scan limit counts.
+func TestTranscodeInvalidBytes(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"plain ascii", "plain ascii"},
+		{"café 😀", "café 😀"},
+		{"\xff", "ÿ"},
+		{"café\xff😀\x80é", "caféÿ😀\u0080é"},
+		{"\xe2\x82", "â\u0082"}, // a truncated three-byte sequence
+		{"\xef\xbf\xbd", "�"},   // a valid encoding of U+FFFD stays
+	}
+	for _, tt := range tests {
+		got := transcodeInvalidBytes(tt.in)
+		if got != tt.want {
+			t.Errorf("transcodeInvalidBytes(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+		if !utf8.ValidString(got) {
+			t.Errorf("transcodeInvalidBytes(%q) = %q is not valid UTF-8", tt.in, got)
+		}
+		if g, w := utf8.RuneCountInString(got), utf8.RuneCountInString(tt.in); g != w {
+			t.Errorf("transcodeInvalidBytes(%q) has %d runes, want %d", tt.in, g, w)
+		}
+	}
+}
+
+// A custom detect callback sees valid non-ASCII tokens as the caller wrote
+// them when other bytes in the text are not valid UTF-8, and the entity it
+// flags is reported at its byte span in the original text.
+func TestScanSensitiveInfoMixedEncodingCustomToken(t *testing.T) {
+	const label EntityType = "DRINK"
+	var seen []string
+	detect := func(_ context.Context, tokens []string) []EntityType {
+		out := make([]EntityType, len(tokens))
+		for i, tok := range tokens {
+			seen = append(seen, tok)
+			if tok == "café" {
+				out[i] = label
+			}
+		}
+		return out
+	}
+	evaluator, err := newLocalEvaluator(context.Background(), []Rule{
+		SensitiveInfo(SensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{label}}),
+	}, detect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer evaluator.close(context.Background())
+
+	text := "\xff order a café \xfe now"
+	outcome, err := evaluator.scanSensitiveInfo(context.Background(), text, nil, []EntityType{label}, nil, 0)
+	if err != nil {
+		t.Fatalf("scanSensitiveInfo: %v", err)
+	}
+	if len(outcome.Denied) != 1 {
+		t.Fatalf("denied = %#v, want one entity; tokens seen = %q", outcome.Denied, seen)
+	}
+	e := outcome.Denied[0]
+	if got := text[e.Start:e.End]; got != "café" || e.IdentifiedType != label {
+		t.Fatalf("denied %s at %q, want %s at \"café\"", e.IdentifiedType, got, label)
 	}
 }

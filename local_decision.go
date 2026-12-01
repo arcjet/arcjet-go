@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -318,12 +319,12 @@ func (e *localEvaluator) scanSensitiveInfo(ctx context.Context, text string, all
 
 	// The guest refuses a string that is not valid UTF-8, and every caller
 	// fails open on a scan error, so one stray byte would hide every entity in
-	// the text. Scan the Latin-1 decoding instead, as withValidUTF8 does for
-	// request details, and map the offsets back to the caller's text.
+	// the text. Scan it with only the invalid bytes transcoded, and map the
+	// offsets back to the caller's text.
 	scanned := text
-	decoded := !utf8.ValidString(text)
-	if decoded {
-		scanned = latin1IfInvalidUTF8(text)
+	transcoded := !utf8.ValidString(text)
+	if transcoded {
+		scanned = transcodeInvalidBytes(text)
 	}
 
 	start := time.Now()
@@ -336,36 +337,62 @@ func (e *localEvaluator) scanSensitiveInfo(ctx context.Context, text string, all
 		Denied:    detectedEntitiesFromWire(result.Denied),
 		ElapsedMs: safeUint64FromInt64(time.Since(start).Milliseconds()),
 	}
-	if decoded {
-		latin1OffsetsToOriginal(scanned, outcome.Allowed, outcome.Denied)
+	if transcoded {
+		transcodedOffsetsToOriginal(text, outcome.Allowed, outcome.Denied)
 	}
 	return outcome, nil
 }
 
-// latin1OffsetsToOriginal rewrites the byte offsets of entities found in
-// decoded, the Latin-1 decoding of a string that is not valid UTF-8, into byte
-// offsets in that original string. Latin-1 decoding turns each original byte
-// into one rune, and the guest reports offsets on rune boundaries, so an
-// offset's original position is the number of runes before it in decoded.
-func latin1OffsetsToOriginal(decoded string, groups ...[]detectedEntity) {
+// transcodeInvalidBytes returns s with each byte that is not part of a valid
+// UTF-8 sequence replaced by the rune of the same value, as Latin-1 decodes it.
+// Valid runes are kept as they are, so a custom detect callback sees the
+// caller's tokens, and the result has exactly as many runes as
+// [utf8.RuneCountInString] counts in s, which is what the scan limit counts.
+func transcodeInvalidBytes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + len(s)/2)
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			b.WriteRune(rune(s[i]))
+		} else {
+			b.WriteString(s[i : i+size])
+		}
+		i += size
+	}
+	return b.String()
+}
+
+// transcodedOffsetsToOriginal rewrites the byte offsets of entities found in
+// transcodeInvalidBytes(original) into byte offsets in original. Each rune of
+// the transcoded text comes from one valid rune of original, of the same
+// length, or from one invalid byte, which became two bytes. The guest reports
+// offsets on rune boundaries, so walking both strings rune by rune maps every
+// offset exactly.
+func transcodedOffsetsToOriginal(original string, groups ...[]detectedEntity) {
 	var offsets []*uint32
 	for _, entities := range groups {
 		for i := range entities {
 			offsets = append(offsets, &entities[i].Start, &entities[i].End)
 		}
 	}
-	// Sorting lets one pass over decoded convert every offset.
+	// Sorting lets one pass over original convert every offset.
 	slices.SortFunc(offsets, func(a, b *uint32) int { return cmp.Compare(*a, *b) })
-	pos := 0
-	var runes uint32
+	pos, transcodedPos := 0, 0
 	for _, offset := range offsets {
 		target := int(*offset)
-		for pos < target && pos < len(decoded) {
-			_, size := utf8.DecodeRuneInString(decoded[pos:])
+		for transcodedPos < target && pos < len(original) {
+			r, size := utf8.DecodeRuneInString(original[pos:])
 			pos += size
-			runes++
+			if r == utf8.RuneError && size == 1 {
+				// Every invalid byte is at least 0x80, so its rune takes two
+				// bytes.
+				transcodedPos += 2
+			} else {
+				transcodedPos += size
+			}
 		}
-		*offset = runes
+		*offset = safeUint32(pos)
 	}
 }
 
