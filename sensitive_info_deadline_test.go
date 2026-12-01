@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,37 +17,58 @@ import (
 	"github.com/arcjet/arcjet-go/internal/proto/decide/v2/decidev2connect"
 )
 
+// expiringContext is a context whose deadline passes when expire is called,
+// so a test can end it while a scan is running instead of racing a timer.
+type expiringContext struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func newExpiringContext() *expiringContext {
+	return &expiringContext{Context: context.Background(), done: make(chan struct{})}
+}
+
+func (c *expiringContext) Deadline() (time.Time, bool) { return time.Now().Add(time.Hour), true }
+func (c *expiringContext) Done() <-chan struct{}       { return c.done }
+func (c *expiringContext) expire()                     { c.once.Do(func() { close(c.done) }) }
+
+func (c *expiringContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
 // scanStopper provides a custom detect callback that records that the scan
-// reached it and returns only once the scan's context is done, so the guest
-// is still running when the context ends.
+// reached it, ends the scan's context, and returns only once that context is
+// done, so the guest is still running when the context ends.
 type scanStopper struct {
 	entered atomic.Bool
-	cancel  context.CancelFunc
+	end     func()
 }
 
 func (s *scanStopper) detect(ctx context.Context, tokens []string) []EntityType {
 	s.entered.Store(true)
-	if s.cancel != nil {
-		s.cancel()
-	}
+	s.end()
 	<-ctx.Done()
 	return make([]EntityType, len(tokens))
 }
 
-// context returns the scan's context: one whose short deadline passes while
-// the callback waits, or, when cancelled is set, one the callback cancels.
-// Compile the scan factory before calling it, so the deadline cannot pass
-// while the guest compiles.
+// context returns the scan's context: one whose deadline the callback makes
+// pass, or, when cancelled is set, one the callback cancels.
 func (s *scanStopper) context(t *testing.T, cancelled bool) context.Context {
 	t.Helper()
 	if cancelled {
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		s.cancel = cancel
+		s.end = cancel
 		return ctx
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	t.Cleanup(cancel)
+	ctx := newExpiringContext()
+	s.end = ctx.expire
 	return ctx
 }
 
@@ -59,8 +81,8 @@ func (s *scanStopper) requireEntered(t *testing.T) {
 	}
 }
 
-// warmScanFactory compiles eval's scan factory before a test starts its
-// deadline.
+// warmScanFactory compiles eval's scan factory on a context the test does not
+// end, so ending the scan's context can only stop the scan.
 func warmScanFactory(t *testing.T, eval *localEvaluator) {
 	t.Helper()
 	if _, err := eval.scanFactoryLazy(context.Background()); err != nil {
