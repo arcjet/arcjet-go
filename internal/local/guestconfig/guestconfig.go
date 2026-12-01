@@ -31,13 +31,24 @@ import "github.com/tetratelabs/wazero"
 // invalid bytes scanned as Latin-1 all stop at the same count.
 const MemoryLimitPages = 16384
 
+// compilationCache holds every guest compiled in this process, so a later
+// factory with the same guest and configuration reuses the compiled code
+// rather than compiling it again. Closing a factory does not free the compiled
+// code; it stays cached for the life of the process.
+//
+// The two configurations compile the same guest into different code, and
+// both share this cache safely: wazero includes CloseOnContextDone in the
+// module ID it caches a compiled module under.
+var compilationCache = wazero.NewCompilationCache()
+
 // RuntimeConfig returns the wazero runtime configuration for a guest factory
 // whose calls are short and run on every request, such as fingerprinting and
 // bot, email and filter rules. It caps memory but does not stop a call when
 // its context is done: see [CancellableRuntimeConfig] for the cost.
 func RuntimeConfig() wazero.RuntimeConfig {
 	return wazero.NewRuntimeConfig().
-		WithMemoryLimitPages(MemoryLimitPages)
+		WithMemoryLimitPages(MemoryLimitPages).
+		WithCompilationCache(compilationCache)
 }
 
 // CancellableRuntimeConfig returns [RuntimeConfig] with CloseOnContextDone, for
