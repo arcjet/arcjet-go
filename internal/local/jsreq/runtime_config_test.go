@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -103,14 +104,31 @@ func TestFactoriesLimitGuestMemory(t *testing.T) {
 	}
 }
 
-// stopsOnDoneContext reports whether a call into an instance from factory
-// stops when its context is done.
-func stopsOnDoneContext(t *testing.T, factory *JsReqFactory) bool {
+// stopsWhenCancelledMidCall reports whether a scan from a factory built by
+// newFactory stops when its context is cancelled after the guest is already
+// running. The custom detect callback, which the guest calls once per token,
+// cancels the context on its first call, so only the compiled code's own
+// cancellation checks can stop the rest of the scan.
+func stopsWhenCancelledMidCall(t *testing.T, newFactory func(context.Context, Callbacks) (*JsReqFactory, error)) bool {
 	t.Helper()
-	inst := newTestInstance(t, factory)
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_, err := inst.DetectSensitiveInfo(ctx, "reach me at test@example.com", detectConfig())
+	defer cancel()
+	var once sync.Once
+	factory, err := newFactory(context.Background(), Callbacks{
+		DetectSensitiveInfo: func(_ context.Context, tokens []string) []SensitiveInfoEntity {
+			once.Do(cancel)
+			return make([]SensitiveInfoEntity, len(tokens))
+		},
+	})
+	if err != nil {
+		t.Fatalf("factory: %v", err)
+	}
+	defer factory.Close(context.Background())
+	inst := newTestInstance(t, factory)
+
+	config := detectConfig()
+	config.SkipCustomDetect = false
+	_, err = inst.DetectSensitiveInfo(ctx, strings.Repeat("a ", 1<<16), config)
 	if err == nil {
 		return false
 	}
@@ -122,63 +140,60 @@ func stopsOnDoneContext(t *testing.T, factory *JsReqFactory) bool {
 }
 
 // The two factories compile the guest into different code, and only the
-// cancellable one checks for a done context. They share one compilation
-// cache, and each keeps its own behaviour whichever was compiled first, so a
-// cached build of one configuration is never handed to the other.
+// cancellable one checks for cancellation while the guest runs. They share
+// one compilation cache, and each keeps its own behaviour whichever was
+// compiled first, so a cached build of one configuration is never handed to
+// the other.
 func TestFactoriesKeepTheirConfigurationAcrossCompilations(t *testing.T) {
-	ctx := context.Background()
 	for i, cancellable := range []bool{true, false, true, false} {
 		newFactory := NewFactory
 		if cancellable {
 			newFactory = NewCancellableFactory
 		}
-		factory, err := newFactory(ctx, Callbacks{})
-		if err != nil {
-			t.Fatalf("factory %d: %v", i, err)
-		}
-		got := stopsOnDoneContext(t, factory)
-		factory.Close(ctx)
-		if got != cancellable {
-			t.Fatalf("factory %d (cancellable = %v): call stopped on a done context = %v", i, cancellable, got)
+		if got := stopsWhenCancelledMidCall(t, newFactory); got != cancellable {
+			t.Fatalf("factory %d (cancellable = %v): scan stopped when cancelled mid-call = %v", i, cancellable, got)
 		}
 	}
 }
 
-// A factory after the first reuses the guest compiled for its
-// configuration rather than compiling it again. The comparison is with an
-// uncached compile timed in the same process, so a slow machine slows both.
+// A factory after the first reuses the guest compiled for its configuration
+// rather than compiling it again. The comparison is with an uncached compile
+// of the same configuration in the same process, so a slow machine slows
+// both, and the fastest of three cached builds is used, so one scheduling
+// pause cannot fail the test.
 func TestFactoriesReuseTheCompiledGuest(t *testing.T) {
 	ctx := context.Background()
-	for name, newFactory := range map[string]func(context.Context, Callbacks) (*JsReqFactory, error){
-		"NewFactory":            NewFactory,
-		"NewCancellableFactory": NewCancellableFactory,
+	for name, tc := range map[string]struct {
+		newFactory  func(context.Context, Callbacks) (*JsReqFactory, error)
+		cancellable bool
+	}{
+		"NewFactory":            {NewFactory, false},
+		"NewCancellableFactory": {NewCancellableFactory, true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			warm, err := newFactory(ctx, Callbacks{})
-			if err != nil {
-				t.Fatal(err)
+			build := func(newFactory func() (*JsReqFactory, error)) time.Duration {
+				start := time.Now()
+				factory, err := newFactory()
+				elapsed := time.Since(start)
+				if err != nil {
+					t.Fatal(err)
+				}
+				factory.Close(ctx)
+				return elapsed
 			}
-			warm.Close(ctx)
+			cached := func() (*JsReqFactory, error) { return tc.newFactory(ctx, Callbacks{}) }
+			build(cached)
+			cachedTime := min(build(cached), build(cached), build(cached))
 
-			start := time.Now()
-			cached, err := newFactory(ctx, Callbacks{})
-			cachedTime := time.Since(start)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cached.Close(ctx)
-
-			start = time.Now()
-			uncached, err := NewJsReqFactory(ctx, wazero.NewRuntimeConfig(),
-				defaultEmailOverrides{}, sensitiveInfoIdentifier{}, defaultBotVerifier{}, defaultBotIdentifier{}, defaultFilterOverrides{})
-			uncachedTime := time.Since(start)
-			if err != nil {
-				t.Fatal(err)
-			}
-			uncached.Close(ctx)
+			uncachedConfig := wazero.NewRuntimeConfig().
+				WithMemoryLimitPages(guestconfig.MemoryLimitPages).
+				WithCloseOnContextDone(tc.cancellable)
+			uncachedTime := build(func() (*JsReqFactory, error) {
+				return newFactory(ctx, uncachedConfig, Callbacks{})
+			})
 
 			if cachedTime*4 > uncachedTime {
-				t.Fatalf("second factory took %v, uncached compile %v; want under a quarter", cachedTime, uncachedTime)
+				t.Fatalf("cached factory took %v, uncached compile %v; want under a quarter", cachedTime, uncachedTime)
 			}
 		})
 	}
