@@ -1018,8 +1018,9 @@ type GuardSensitiveInfoOptions struct {
 	// and [SensitiveInfoCreditCardNumber] are detected.
 	//
 	// When the backend declares a scan limit ([SensitiveInfoBackendLimiter]),
-	// text with more characters than the limit is denied without being
-	// scanned: the submission carries a computed DENY with no detected
+	// or without a backend, where the limit is
+	// [BundledSensitiveInfoMaxInputChars], text with more characters than the
+	// limit is denied without being scanned: the submission carries a computed DENY with no detected
 	// entities, which Arcjet enforces when the rule is LIVE.
 	Backend SensitiveInfoBackend
 	// Label identifies this rule in the Arcjet dashboard.
@@ -1127,7 +1128,10 @@ func (r *GuardSensitiveInfoRule) Text(text string) GuardRuleInput {
 		}
 		outcome, err := eval.scanSensitiveInfo(ctx, text, allow, deny, backend, 0)
 		if err != nil {
-			payload["resultError"] = map[string]any{"message": err.Error(), "code": "AJ1200"}
+			// The message is fixed because a scan error can carry the scanned
+			// text: a custom detect callback's panic message is returned in the
+			// guest's error, and a backend's error is its own to word.
+			payload["resultError"] = map[string]any{"message": "local sensitive info scan failed", "code": "AJ1200"}
 			// Fail open: the scan error is reported to Arcjet via resultError in
 			// the submission, so the Guard call proceeds rather than erroring.
 			return r.base.submission(map[string]any{"localSensitiveInfo": payload}), nil //nolint:nilerr // fail open (see above)

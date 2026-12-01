@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/arcjet/arcjet-go/internal/local/jsreq"
 )
@@ -305,6 +306,38 @@ func TestLocalEvaluatorWarmsFactoryForFingerprintOnlyRules(t *testing.T) {
 	defer evaluator.close(context.Background())
 	if evaluator.factory == nil {
 		t.Fatal("expected the jsreq factory to warm for any configured rule")
+	}
+}
+
+// TestScanSensitiveInfoReturnsGuestError checks that a failed guest call
+// reaches the caller as an error rather than a panic. The detect callback
+// panics on one token; wazero turns a panic in a host function into an error
+// from the guest call.
+func TestScanSensitiveInfoReturnsGuestError(t *testing.T) {
+	detect := func(_ context.Context, tokens []string) []EntityType {
+		if slices.Contains(tokens, "boom") {
+			panic("detect callback failed")
+		}
+		return make([]EntityType, len(tokens))
+	}
+	evaluator, err := newLocalEvaluator(context.Background(), []Rule{
+		SensitiveInfo(SensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{SensitiveInfoEmail}}),
+	}, detect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer evaluator.close(context.Background())
+
+	if _, err := evaluator.scanSensitiveInfo(context.Background(), "boom", nil, []EntityType{SensitiveInfoEmail}, nil, 0); err == nil {
+		t.Fatal("scanSensitiveInfo with a failing guest call: err = nil, want an error")
+	}
+	// Each scan runs on its own instance, so the failure leaves later scans working.
+	outcome, err := evaluator.scanSensitiveInfo(context.Background(), "reach me at test@example.com", nil, []EntityType{SensitiveInfoEmail}, nil, 0)
+	if err != nil {
+		t.Fatalf("scanSensitiveInfo after a failed scan: %v", err)
+	}
+	if len(outcome.Denied) != 1 {
+		t.Fatalf("Denied = %v, want one email", outcome.Denied)
 	}
 }
 
@@ -705,5 +738,168 @@ func TestLocalFingerprintScalesWithCookieAndHeaderCount(t *testing.T) {
 	}
 	if elapsed > time.Second {
 		t.Fatalf("fingerprint of %d cookies and %d headers took %v, want under 1s", n, n, elapsed)
+	}
+}
+
+// TestScanSensitiveInfoInvalidUTF8 covers text that is not valid UTF-8, which
+// the guest refuses: the scan transcodes the invalid bytes and reports offsets
+// into the caller's original text.
+func TestScanSensitiveInfoInvalidUTF8(t *testing.T) {
+	evaluator, err := newLocalEvaluator(context.Background(), []Rule{
+		SensitiveInfo(SensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{SensitiveInfoEmail}}),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer evaluator.close(context.Background())
+
+	tests := []struct {
+		name string
+		text string
+		want []string
+	}{
+		{"invalid byte after the entity", "reach me at alice@example.com \xff", []string{"alice@example.com"}},
+		{"invalid byte before the entity", "\xffreach me at alice@example.com", []string{"alice@example.com"}},
+		{"valid multi-byte runes beside an invalid byte", "é\xff日本 alice@example.com", []string{"alice@example.com"}},
+		{"entities on both sides of invalid bytes", "bob@example.com \xfe\xff\x80 é alice@example.com", []string{"bob@example.com", "alice@example.com"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			outcome, err := evaluator.scanSensitiveInfo(context.Background(), tt.text, nil, []EntityType{SensitiveInfoEmail}, nil, 0)
+			if err != nil {
+				t.Fatalf("scanSensitiveInfo: %v", err)
+			}
+			got := make([]string, 0, len(outcome.Denied))
+			for _, e := range outcome.Denied {
+				if e.Start > e.End || int(e.End) > len(tt.text) {
+					t.Fatalf("entity span [%d, %d) is outside the %d-byte text", e.Start, e.End, len(tt.text))
+				}
+				got = append(got, tt.text[e.Start:e.End])
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("denied entities sliced from the original text = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// Only the bytes that are not valid UTF-8 are transcoded: valid runes reach
+// the guest unchanged, and the guest sees exactly as many characters as
+// utf8.RuneCountInString counts, which is what the scan limit counts.
+func TestTranscodeInvalidBytes(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"plain ascii", "plain ascii"},
+		{"café 😀", "café 😀"},
+		{"\xff", "ÿ"},
+		{"café\xff😀\x80é", "caféÿ😀\u0080é"},
+		{"\xe2\x82", "â\u0082"}, // a truncated three-byte sequence
+		{"\xef\xbf\xbd", "�"},   // a valid encoding of U+FFFD stays
+	}
+	for _, tt := range tests {
+		got := transcodeInvalidBytes(tt.in)
+		if got != tt.want {
+			t.Errorf("transcodeInvalidBytes(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+		if !utf8.ValidString(got) {
+			t.Errorf("transcodeInvalidBytes(%q) = %q is not valid UTF-8", tt.in, got)
+		}
+		if g, w := utf8.RuneCountInString(got), utf8.RuneCountInString(tt.in); g != w {
+			t.Errorf("transcodeInvalidBytes(%q) has %d runes, want %d", tt.in, g, w)
+		}
+	}
+}
+
+// A custom detect callback sees valid non-ASCII tokens as the caller wrote
+// them when other bytes in the text are not valid UTF-8, and the entity it
+// flags is reported at its byte span in the original text.
+func TestScanSensitiveInfoMixedEncodingCustomToken(t *testing.T) {
+	const label EntityType = "DRINK"
+	var seen []string
+	detect := func(_ context.Context, tokens []string) []EntityType {
+		out := make([]EntityType, len(tokens))
+		for i, tok := range tokens {
+			seen = append(seen, tok)
+			if tok == "café" {
+				out[i] = label
+			}
+		}
+		return out
+	}
+	evaluator, err := newLocalEvaluator(context.Background(), []Rule{
+		SensitiveInfo(SensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{label}}),
+	}, detect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer evaluator.close(context.Background())
+
+	text := "\xff order a café \xfe now"
+	outcome, err := evaluator.scanSensitiveInfo(context.Background(), text, nil, []EntityType{label}, nil, 0)
+	if err != nil {
+		t.Fatalf("scanSensitiveInfo: %v", err)
+	}
+	if len(outcome.Denied) != 1 {
+		t.Fatalf("denied = %#v, want one entity; tokens seen = %q", outcome.Denied, seen)
+	}
+	e := outcome.Denied[0]
+	if got := text[e.Start:e.End]; got != "café" || e.IdentifiedType != label {
+		t.Fatalf("denied %s at %q, want %s at \"café\"", e.IdentifiedType, got, label)
+	}
+}
+
+// Only sensitive-info scans run on the cancellable factory: a done context
+// stops a scan, while the fingerprint every Protect computes runs to
+// completion without the per-loop cancellation checks.
+func TestLocalEvaluatorCancelsOnlySensitiveInfoScans(t *testing.T) {
+	evaluator, err := newLocalEvaluator(context.Background(), []Rule{
+		SensitiveInfo(SensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{SensitiveInfoEmail}}),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer evaluator.close(context.Background())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := evaluator.scanSensitiveInfo(ctx, "reach me at test@example.com", nil, []EntityType{SensitiveInfoEmail}, nil, 0); err == nil {
+		t.Fatal("scanSensitiveInfo with a done context: err = nil, want an error")
+	}
+	fingerprint, err := evaluator.fingerprint(ctx, ProtectDetails{IP: "203.0.113.10", Method: "GET", Host: "example.com", Path: "/"}, []string{"ip.src"})
+	if err != nil {
+		t.Fatalf("fingerprint with a done context: %v", err)
+	}
+	if fingerprint == "" {
+		t.Fatal("fingerprint is empty")
+	}
+}
+
+// The scan factory is compiled at construction only when a SensitiveInfo rule
+// scans with the guest, so a client without one doesn't compile the guest
+// twice.
+func TestLocalEvaluatorWarmsScanFactoryForSensitiveInfoRules(t *testing.T) {
+	for name, tc := range map[string]struct {
+		rule     Rule
+		wantScan bool
+	}{
+		"sensitive info": {SensitiveInfo(SensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{SensitiveInfoEmail}}), true},
+		// A backend scans the text itself, so the guest never does.
+		"sensitive info with a backend": {SensitiveInfo(SensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{SensitiveInfoEmail}, Backend: &mockBackend{}}), false},
+		"bot detection":                 {DetectBot(BotOptions{Mode: ModeLive, Deny: []string{"CURL"}}), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			evaluator, err := newLocalEvaluator(context.Background(), []Rule{tc.rule}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer evaluator.close(context.Background())
+			if evaluator.factory == nil {
+				t.Fatal("expected the request-rule factory to be warmed")
+			}
+			if got := evaluator.scanFactory != nil; got != tc.wantScan {
+				t.Fatalf("scan factory warmed = %v, want %v", got, tc.wantScan)
+			}
+		})
 	}
 }

@@ -183,9 +183,11 @@ func (r *Redactor) Redact(ctx context.Context, candidate string) (redacted strin
 		return "", nil, ErrClosed
 	}
 
-	// The generated bindings panic on wasm memory errors; convert that into an
-	// error so a malformed input can't crash the caller. Registered before the
-	// instance defer so it runs last and also covers a panic from inst.Close.
+	// The generated bindings return guest failures as errors. This recover
+	// guards the span splicing below, where an out-of-order or out-of-range
+	// span from the component would panic on the slice, so a malformed result
+	// can't crash the caller. Registered before the instance defer so it runs
+	// last and also covers a panic from inst.Close.
 	defer func() {
 		if rec := recover(); rec != nil {
 			redacted = ""
@@ -206,7 +208,10 @@ func (r *Redactor) Redact(ctx context.Context, candidate string) (redacted strin
 		SkipCustomDetect:  r.skipDetect,
 		SkipCustomRedact:  r.skipReplace,
 	}
-	redactions := inst.Redact(ctx, candidate, cfg)
+	redactions, err := inst.Redact(ctx, candidate, cfg)
+	if err != nil {
+		return "", nil, fmt.Errorf("arcjet/redact: %w", err)
+	}
 
 	// Rebuild the string in one forward pass. start/end are byte offsets into
 	// candidate (matching Go indexing), and the component returns spans in

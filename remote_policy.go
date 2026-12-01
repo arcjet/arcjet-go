@@ -376,10 +376,11 @@ func (r *remotePolicyRuntime) localResult(ctx context.Context, policy *decidev2.
 		ValueSha256:    localPolicyDigest(text),
 		Type:           decidev2.GuardRuleType_GUARD_RULE_TYPE_LOCAL_SENSITIVE_INFO,
 	}
-	// A value longer than the backend scans is denied without scanning it, so
-	// nothing past the limit goes through unchecked. The attestation is a DENY
-	// with nothing detected: it reports no detection that never happened, and
-	// the server enforces it as a local denial when the rule is live.
+	// A value longer than the backend or the bundled analyzer scans is denied
+	// without scanning it, so nothing past the limit goes through unchecked.
+	// The attestation is a DENY with nothing detected: it reports no detection
+	// that never happened, and the server enforces it as a local denial when
+	// the rule is live.
 	if _, over := checkSensitiveInfoLimit(r.local.logger(), r.backend, text); over {
 		elapsed := uint64(0)
 		result.DurationMs = &elapsed

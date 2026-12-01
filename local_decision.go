@@ -1,12 +1,16 @@
 package arcjet
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/arcjet/arcjet-go/internal/local/jsreq"
 	decidev1 "github.com/arcjet/arcjet-go/internal/proto/decide/v1alpha1"
@@ -39,10 +43,14 @@ func (d *localDecision) liveDeny() bool {
 }
 
 type localEvaluator struct {
-	mu        sync.Mutex
-	factory   *jsreq.JsReqFactory
-	closed    bool
-	callbacks jsreq.Callbacks
+	mu      sync.Mutex
+	factory *jsreq.JsReqFactory
+	// scanFactory runs sensitive-info scans. It is compiled separately, with
+	// cancellation enabled (see jsreq.NewCancellableFactory), so the checks
+	// that cost a scan little don't slow every other call.
+	scanFactory *jsreq.JsReqFactory
+	closed      bool
+	callbacks   jsreq.Callbacks
 	// detect is the public custom detection callback, retained so the
 	// pluggable-backend path can forward it (the wasm path uses callbacks).
 	detect SensitiveInfoDetect
@@ -79,6 +87,11 @@ func newLocalEvaluator(ctx context.Context, rules []Rule, detect SensitiveInfoDe
 	}
 	if _, err := evaluator.factoryLazy(ctx); err != nil {
 		return nil, err
+	}
+	if slices.ContainsFunc(rules, ruleScansWithGuest) {
+		if _, err := evaluator.scanFactoryLazy(ctx); err != nil {
+			return nil, err
+		}
 	}
 	return evaluator, nil
 }
@@ -168,7 +181,7 @@ func (e *localEvaluator) validateEmail(ctx context.Context, opts EmailOptions, d
 	// constants of an unexported int type that both satisfy
 	// `EmailValidity`. Comparing against the constants is the only way
 	// to discriminate.
-	if result.Validity != jsreq.Invalid {
+	if result.Validity != jsreq.EmailValidityInvalid {
 		return nil, nil
 	}
 	reason := &decidev1.Reason{Reason: &decidev1.Reason_Email{
@@ -307,19 +320,89 @@ func (e *localEvaluator) scanSensitiveInfo(ctx context.Context, text string, all
 		return scanSensitiveInfoBackend(ctx, text, allow, deny, backend, e.detect)
 	}
 
-	inst, release, err := e.instance(ctx)
+	inst, release, err := e.scanInstance(ctx)
 	if err != nil {
 		return sensitiveInfoOutcome{}, err
 	}
 	defer release()
 
+	// The guest refuses a string that is not valid UTF-8, and every caller
+	// fails open on a scan error, so one stray byte would hide every entity in
+	// the text. Scan it with only the invalid bytes transcoded, and map the
+	// offsets back to the caller's text.
+	scanned := text
+	transcoded := !utf8.ValidString(text)
+	if transcoded {
+		scanned = transcodeInvalidBytes(text)
+	}
+
 	start := time.Now()
-	result := inst.DetectSensitiveInfo(ctx, text, sensitiveInfoConfig(allow, deny, e.hasCustomDetect(), windowSize))
-	return sensitiveInfoOutcome{
+	result, err := inst.DetectSensitiveInfo(ctx, scanned, sensitiveInfoConfig(allow, deny, e.hasCustomDetect(), windowSize))
+	if err != nil {
+		return sensitiveInfoOutcome{}, err
+	}
+	outcome := sensitiveInfoOutcome{
 		Allowed:   detectedEntitiesFromWire(result.Allowed),
 		Denied:    detectedEntitiesFromWire(result.Denied),
 		ElapsedMs: safeUint64FromInt64(time.Since(start).Milliseconds()),
-	}, nil
+	}
+	if transcoded {
+		transcodedOffsetsToOriginal(text, outcome.Allowed, outcome.Denied)
+	}
+	return outcome, nil
+}
+
+// transcodeInvalidBytes returns s with each byte that is not part of a valid
+// UTF-8 sequence replaced by the rune of the same value, as Latin-1 decodes it.
+// Valid runes are kept as they are, so a custom detect callback sees the
+// caller's tokens, and the result has exactly as many runes as
+// [utf8.RuneCountInString] counts in s, which is what the scan limit counts.
+func transcodeInvalidBytes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + len(s)/2)
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			b.WriteRune(rune(s[i]))
+		} else {
+			b.WriteString(s[i : i+size])
+		}
+		i += size
+	}
+	return b.String()
+}
+
+// transcodedOffsetsToOriginal rewrites the byte offsets of entities found in
+// transcodeInvalidBytes(original) into byte offsets in original. Each rune of
+// the transcoded text comes from one valid rune of original, of the same
+// length, or from one invalid byte, which became two bytes. The guest reports
+// offsets on rune boundaries, so walking both strings rune by rune maps every
+// offset exactly.
+func transcodedOffsetsToOriginal(original string, groups ...[]detectedEntity) {
+	var offsets []*uint32
+	for _, entities := range groups {
+		for i := range entities {
+			offsets = append(offsets, &entities[i].Start, &entities[i].End)
+		}
+	}
+	// Sorting lets one pass over original convert every offset.
+	slices.SortFunc(offsets, func(a, b *uint32) int { return cmp.Compare(*a, *b) })
+	pos, transcodedPos := 0, 0
+	for _, offset := range offsets {
+		target := int(*offset)
+		for transcodedPos < target && pos < len(original) {
+			r, size := utf8.DecodeRuneInString(original[pos:])
+			pos += size
+			if r == utf8.RuneError && size == 1 {
+				// Every invalid byte is at least 0x80, so its rune takes two
+				// bytes.
+				transcodedPos += 2
+			} else {
+				transcodedPos += size
+			}
+		}
+		*offset = safeUint32(pos)
+	}
 }
 
 // scanSensitiveInfoBackend dispatches detection to a pluggable backend,
@@ -365,7 +448,17 @@ func localDeny(ruleID string, mode Mode, ttl uint32, reason *decidev1.Reason) *l
 // stays cached on the evaluator. Instantiation runs outside the lock so
 // concurrent requests don't serialize on it.
 func (e *localEvaluator) instance(ctx context.Context) (*jsreq.JsReqInstance, func(), error) {
-	factory, err := e.factoryLazy(ctx)
+	return instantiate(ctx, e.factoryLazy)
+}
+
+// scanInstance is instance for a sensitive-info scan: the instance comes from
+// the cancellable scan factory.
+func (e *localEvaluator) scanInstance(ctx context.Context) (*jsreq.JsReqInstance, func(), error) {
+	return instantiate(ctx, e.scanFactoryLazy)
+}
+
+func instantiate(ctx context.Context, factoryLazy func(context.Context) (*jsreq.JsReqFactory, error)) (*jsreq.JsReqInstance, func(), error) {
+	factory, err := factoryLazy(ctx)
 	if err != nil {
 		return nil, func() {}, err
 	}
@@ -380,19 +473,29 @@ func (e *localEvaluator) instance(ctx context.Context) (*jsreq.JsReqInstance, fu
 // access. After `close` has run, returns ErrWasmClosed so post-teardown
 // requests don't silently reopen the module.
 func (e *localEvaluator) factoryLazy(ctx context.Context) (*jsreq.JsReqFactory, error) {
+	return e.compileOnce(ctx, &e.factory, jsreq.NewFactory)
+}
+
+// scanFactoryLazy is factoryLazy for the cancellable scan factory.
+func (e *localEvaluator) scanFactoryLazy(ctx context.Context) (*jsreq.JsReqFactory, error) {
+	return e.compileOnce(ctx, &e.scanFactory, jsreq.NewCancellableFactory)
+}
+
+// compileOnce returns *slot, compiling it with newFactory on first access.
+func (e *localEvaluator) compileOnce(ctx context.Context, slot **jsreq.JsReqFactory, newFactory func(context.Context, jsreq.Callbacks) (*jsreq.JsReqFactory, error)) (*jsreq.JsReqFactory, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
 		return nil, fmt.Errorf("arcjet: %w", ErrWasmClosed)
 	}
-	if e.factory != nil {
-		return e.factory, nil
+	if *slot != nil {
+		return *slot, nil
 	}
-	factory, err := jsreq.NewFactory(ctx, e.callbacks)
+	factory, err := newFactory(ctx, e.callbacks)
 	if err != nil {
 		return nil, err
 	}
-	e.factory = factory
+	*slot = factory
 	return factory, nil
 }
 
@@ -403,9 +506,11 @@ func (e *localEvaluator) close(ctx context.Context) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.closed = true
-	if e.factory != nil {
-		e.factory.Close(ctx)
-		e.factory = nil
+	for _, factory := range []**jsreq.JsReqFactory{&e.factory, &e.scanFactory} {
+		if *factory != nil {
+			(*factory).Close(ctx)
+			*factory = nil
+		}
 	}
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	decidev1 "github.com/arcjet/arcjet-go/internal/proto/decide/v1alpha1"
 	"github.com/arcjet/arcjet-go/internal/proto/decide/v1alpha1/decidev1alpha1connect"
 	decidev2 "github.com/arcjet/arcjet-go/internal/proto/decide/v2"
+	"github.com/arcjet/arcjet-go/internal/proto/decide/v2/decidev2connect"
 )
 
 // mockBackend is a test SensitiveInfoBackend that returns a canned result (or
@@ -464,5 +466,190 @@ func TestGuardSensitiveInfoBackendLimit(t *testing.T) {
 				t.Fatalf("submission contains the input text: %s", wire)
 			}
 		})
+	}
+}
+
+// Without a backend, the SensitiveInfo rule denies input over
+// BundledSensitiveInfoMaxInputChars without scanning it, and scans input at
+// the limit. The at-limit cases use the densest text measured, one-character
+// words, so a regenerated guest that can no longer scan the limit within its
+// memory cap fails here rather than failing open.
+func TestSensitiveInfoBundledLimit(t *testing.T) {
+	limit := BundledSensitiveInfoMaxInputChars
+	over := strings.Repeat("a ", limit/2) + "a"
+	wantMsg := fmt.Sprintf("sensitive info input of %d characters exceeds the bundled analyzer's limit of %d", limit+1, limit)
+	tests := []struct {
+		name      string
+		mode      Mode
+		text      string
+		wantDeny  bool
+		wantState decidev1.RuleState
+		wantOuter decidev1.Conclusion
+	}{
+		{
+			name: "live over limit", mode: ModeLive, text: over,
+			wantDeny: true, wantState: decidev1.RuleState_RULE_STATE_RUN, wantOuter: decidev1.Conclusion_CONCLUSION_DENY,
+		},
+		{
+			name: "dry run over limit", mode: ModeDryRun, text: over,
+			wantDeny: true, wantState: decidev1.RuleState_RULE_STATE_DRY_RUN, wantOuter: decidev1.Conclusion_CONCLUSION_ALLOW,
+		},
+		{name: "one-character words at limit", mode: ModeLive, text: strings.Repeat("a ", limit/2)},
+		{name: "invalid UTF-8 at limit", mode: ModeLive, text: strings.Repeat("\xff ", limit/2)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Scanning the limit takes seconds and shares no state between
+			// goroutines, so the race detector would only slow it down. CI runs
+			// it in the root package's test step without -race.
+			if !tt.wantDeny && raceEnabled {
+				t.Skip("scans the full limit; runs without -race")
+			}
+			rule := SensitiveInfo(SensitiveInfoOptions{Mode: tt.mode, Deny: []EntityType{SensitiveInfoEmail}})
+			var logs bytes.Buffer
+			eval := newLazyLocalEvaluator(nil)
+			eval.log = slog.New(slog.NewTextHandler(&logs, nil))
+			defer eval.close(context.Background())
+
+			decision, err := rule.evaluateLocal(context.Background(), ProtectDetails{},
+				ProtectOptions{SensitiveInfoValue: tt.text}, eval)
+			if err != nil {
+				t.Fatalf("evaluateLocal: %v", err)
+			}
+			if !tt.wantDeny {
+				if decision != nil {
+					t.Fatalf("expected no decision, got %#v", decision)
+				}
+				if logs.Len() != 0 {
+					t.Fatalf("expected no warning, got %q", logs.String())
+				}
+				return
+			}
+			if decision == nil {
+				t.Fatal("expected a decision")
+			}
+			if got := decision.decision.GetConclusion(); got != tt.wantOuter {
+				t.Fatalf("outer conclusion = %s, want %s", got, tt.wantOuter)
+			}
+			results := decision.decision.GetRuleResults()
+			if len(results) != 1 {
+				t.Fatalf("rule results = %#v", results)
+			}
+			result := results[0]
+			if result.GetConclusion() != decidev1.Conclusion_CONCLUSION_DENY || result.GetState() != tt.wantState {
+				t.Fatalf("rule result = %s/%s", result.GetConclusion(), result.GetState())
+			}
+			if got := result.GetReason().GetError().GetMessage(); got != wantMsg {
+				t.Fatalf("error reason = %q, want %q", got, wantMsg)
+			}
+			if n := strings.Count(logs.String(), "exceeds the bundled analyzer's limit"); n != 1 {
+				t.Fatalf("warnings = %d, want 1: %q", n, logs.String())
+			}
+			if !strings.Contains(logs.String(), fmt.Sprintf("characters=%d", limit+1)) || !strings.Contains(logs.String(), fmt.Sprintf("limit=%d", limit)) {
+				t.Fatalf("warning lacks counts: %q", logs.String())
+			}
+		})
+	}
+}
+
+// Without a backend, the Guard sensitive-info rule sends a computed DENY for
+// input over BundledSensitiveInfoMaxInputChars, never a resultError, which the
+// server treats as fail-open.
+func TestGuardSensitiveInfoBundledLimit(t *testing.T) {
+	rule, err := GuardSensitiveInfo(GuardSensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{SensitiveInfoEmail}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := &testGuardHandler{resp: &decidev2.GuardResponse{
+		Decision: &decidev2.GuardDecision{Id: "gdec_limit", Conclusion: decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW},
+	}}
+	client := newGuardTestClient(t, handler)
+	var logs bytes.Buffer
+	client.local.log = slog.New(slog.NewTextHandler(&logs, nil))
+
+	text := strings.Repeat("a", BundledSensitiveInfoMaxInputChars+1)
+	if _, err := client.Guard(context.Background(), GuardRequest{
+		Label: "tools.limit",
+		Rules: []GuardRuleInput{rule.Text(text)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	subs := handler.seen.GetRuleSubmissions()
+	if len(subs) != 1 {
+		t.Fatalf("submissions = %d, want 1", len(subs))
+	}
+	si := subs[0].GetRule().GetLocalSensitiveInfo()
+	if si.GetResultError() != nil {
+		t.Fatalf("unexpected resultError: %#v", si.GetResultError())
+	}
+	computed := si.GetResultComputed()
+	if computed.GetConclusion() != decidev2.GuardConclusion_GUARD_CONCLUSION_DENY {
+		t.Fatalf("conclusion = %s, want DENY", computed.GetConclusion())
+	}
+	if computed.GetDetected() || len(computed.GetDetectedEntityTypes()) != 0 {
+		t.Fatalf("expected no detected entities, got %#v", computed)
+	}
+	if n := strings.Count(logs.String(), "exceeds the bundled analyzer's limit"); n != 1 {
+		t.Fatalf("warnings = %d, want 1: %q", n, logs.String())
+	}
+}
+
+// A scan error can carry text the scan was given: a custom detect callback
+// that panics has its panic message returned in the guest's error. The Guard
+// submission reports the failure with a fixed message, so nothing from the
+// scanned text leaves the process.
+func TestGuardSensitiveInfoScanErrorKeepsTextLocal(t *testing.T) {
+	const marker = "MARKERTOKEN"
+	handler := &testGuardHandler{resp: &decidev2.GuardResponse{
+		Decision: &decidev2.GuardDecision{Id: "gdec_err", Conclusion: decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW},
+	}}
+	path, h := decidev2connect.NewDecideServiceHandler(handler)
+	mux := http.NewServeMux()
+	mux.Handle(path, h)
+	client, err := NewGuardClient(GuardConfig{
+		Key:        "ajkey_test",
+		BaseURL:    "http://arcjet.test",
+		HTTPClient: &http.Client{Transport: handlerTransport{handler: mux}},
+		SensitiveInfoDetect: func(_ context.Context, tokens []string) []EntityType {
+			for _, tok := range tokens {
+				if strings.Contains(tok, marker) {
+					panic("cannot classify " + tok)
+				}
+			}
+			return make([]EntityType, len(tokens))
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close(context.Background())
+	rule, err := GuardSensitiveInfo(GuardSensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{SensitiveInfoEmail}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := client.Guard(context.Background(), GuardRequest{
+		Label: "tools.scan-error",
+		Rules: []GuardRuleInput{rule.Text("hello " + marker + " world")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	subs := handler.seen.GetRuleSubmissions()
+	if len(subs) != 1 {
+		t.Fatalf("submissions = %d, want 1", len(subs))
+	}
+	resultErr := subs[0].GetRule().GetLocalSensitiveInfo().GetResultError()
+	if resultErr == nil {
+		t.Fatal("expected resultError")
+	}
+	if resultErr.GetCode() != "AJ1200" || resultErr.GetMessage() != "local sensitive info scan failed" {
+		t.Fatalf("resultError = %q / %q", resultErr.GetCode(), resultErr.GetMessage())
+	}
+	wire, err := jsonMarshal(handler.seen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(wire), marker) {
+		t.Fatalf("request contains text from the scan: %s", wire)
 	}
 }

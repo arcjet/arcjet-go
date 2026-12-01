@@ -4,8 +4,9 @@
 # toolchain alone, so most contributors never need mise.
 #
 # Pinned to the gravity commit whose codegen produced the committed bindings.
-# fe2e11f (#197) adds the variants / option<T> / enum-lift codegen the redact
-# world needs; older revs panic generating it (gravity TODO(#9)).
+# Its generated factory constructor takes a wazero.RuntimeConfig, every
+# generated export returns an error rather than panicking on a guest trap, and
+# the host code validates guest-supplied strings and lengths.
 [tools."cargo:https://github.com/arcjet/gravity"]
-version = "rev:fe2e11f39ae0e48526f6c584783fcdfe0e0f25cc"
+version = "rev:df73d2dae7015489681c9953ea3179bf54c5d1cb"
 locked = true
