@@ -1047,7 +1047,9 @@ type GuardSensitiveInfoRule struct {
 // A scan that the Guard call's context stops before it finishes is submitted
 // as a computed DENY with nothing detected, as is text over the scan limit.
 // Guard bounds only its call to Arcjet with a default deadline, so a scan
-// stops only at the caller's own deadline or cancellation.
+// stops only at the caller's own deadline or cancellation. That ended context
+// also stops the call to Arcjet, so [GuardClient.Guard] then returns DENY with
+// reason ERROR and the call's error, as for any failed call.
 func GuardSensitiveInfo(opts GuardSensitiveInfoOptions) (*GuardSensitiveInfoRule, error) {
 	base, err := newGuardRuleBase(opts.Mode, opts.Label, opts.Metadata)
 	if err != nil {

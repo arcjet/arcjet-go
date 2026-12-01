@@ -222,10 +222,12 @@ locally via the same factory, then submits:
 The raw text never reaches the server. Input over the scan limit, and a
 scan that the context stops before it finds anything, are submitted as a
 computed `DENY` with nothing detected. A scan that failed part way is
-submitted as a computed `DENY` of what it found. Any other scan error is
-submitted as `resultError` with code `AJ1200` and a fixed message, never the
-error's own text, because that can contain text the scan was given. Wire
-shape mirrors arcjet-py's `guard/_convert.py:RuleLocalSensitiveInfo`.
+submitted as a computed `DENY` of what it found. A context that ended also
+stops the Guard RPC, so `Guard` then returns `DENY` with reason `ERROR` and
+the RPC error, as for any failed RPC. Any other scan error is submitted as
+`resultError` with code `AJ1200` and a fixed message, never the error's own
+text, because that can contain text the scan was given. Wire shape mirrors
+arcjet-py's `guard/_convert.py:RuleLocalSensitiveInfo`.
 
 The unexported `guardSubmission(ctx, *localEvaluator)` method is the
 seam that lets Guard rules optionally use the shared factory; all

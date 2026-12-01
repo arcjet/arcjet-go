@@ -779,8 +779,11 @@ A bundled scan stops when the call's context ends: at the caller's deadline or
 cancellation, or at Protect's default deadline when the context has none (two
 seconds, or four with an email rule). The rules deny a scan that stops before
 it finishes, as they deny text over the limit, so text that takes too long to
-scan is not let through. With `SensitiveInfo`, the error reason names the
-context error.
+scan is not let through. `SensitiveInfo` returns that denial from `Protect`
+itself, with an error reason naming the context error. `GuardSensitiveInfo`
+submits it as a computed `DENY`, but a context that ended also stops `Guard`'s
+call to Arcjet, so `Guard` returns `DENY` with reason `ERROR` and the call's
+error instead, as for any failed call.
 
 See the [module README](./sensitiveinfo/rampart/README.md) for the full entity
 list and details.

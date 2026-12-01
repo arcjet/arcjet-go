@@ -6,37 +6,65 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	decidev1 "github.com/arcjet/arcjet-go/internal/proto/decide/v1alpha1"
 	"github.com/arcjet/arcjet-go/internal/proto/decide/v1alpha1/decidev1alpha1connect"
 	decidev2 "github.com/arcjet/arcjet-go/internal/proto/decide/v2"
+	"github.com/arcjet/arcjet-go/internal/proto/decide/v2/decidev2connect"
 )
 
-// waitForDone is a custom detect callback that returns only once the scan's
-// context is done, so the guest is still running when the deadline passes or
-// the context is cancelled.
-func waitForDone(ctx context.Context, tokens []string) []EntityType {
+// scanStopper provides a custom detect callback that records that the scan
+// reached it and returns only once the scan's context is done, so the guest
+// is still running when the context ends.
+type scanStopper struct {
+	entered atomic.Bool
+	cancel  context.CancelFunc
+}
+
+func (s *scanStopper) detect(ctx context.Context, tokens []string) []EntityType {
+	s.entered.Store(true)
+	if s.cancel != nil {
+		s.cancel()
+	}
 	<-ctx.Done()
 	return make([]EntityType, len(tokens))
 }
 
-// stoppedScanContext returns a context that ends while a scan using
-// waitForDone is running: by its deadline, or by cancellation from inside
-// the callback.
-func stoppedScanContext(t *testing.T, cancelled bool) (context.Context, SensitiveInfoDetect) {
+// context returns the scan's context: one whose short deadline passes while
+// the callback waits, or, when cancelled is set, one the callback cancels.
+// Compile the scan factory before calling it, so the deadline cannot pass
+// while the guest compiles.
+func (s *scanStopper) context(t *testing.T, cancelled bool) context.Context {
 	t.Helper()
-	if !cancelled {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	if cancelled {
+		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		return ctx, waitForDone
+		s.cancel = cancel
+		return ctx
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	t.Cleanup(cancel)
-	return ctx, func(ctx context.Context, tokens []string) []EntityType {
-		cancel()
-		return waitForDone(ctx, tokens)
+	return ctx
+}
+
+// requireEntered fails the test unless the scan reached the callback, so a
+// passing test stopped a scan that was running.
+func (s *scanStopper) requireEntered(t *testing.T) {
+	t.Helper()
+	if !s.entered.Load() {
+		t.Fatal("the scan never reached the detect callback")
+	}
+}
+
+// warmScanFactory compiles eval's scan factory before a test starts its
+// deadline.
+func warmScanFactory(t *testing.T, eval *localEvaluator) {
+	t.Helper()
+	if _, err := eval.scanFactoryLazy(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -70,18 +98,21 @@ func TestSensitiveInfoDeniesWhenTheScanIsStopped(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, detect := stoppedScanContext(t, tt.cancelled)
+			stopper := &scanStopper{}
 			rule := SensitiveInfo(SensitiveInfoOptions{Mode: tt.mode, Deny: []EntityType{SensitiveInfoEmail}})
 			var logs bytes.Buffer
-			eval := newLazyLocalEvaluator(detect)
+			eval := newLazyLocalEvaluator(stopper.detect)
 			eval.log = slog.New(slog.NewTextHandler(&logs, nil))
 			defer eval.close(context.Background())
+			warmScanFactory(t, eval)
+			ctx := stopper.context(t, tt.cancelled)
 
 			const text = "reach me at user@example.com"
 			decision, err := rule.evaluateLocal(ctx, ProtectDetails{}, ProtectOptions{SensitiveInfoValue: text}, eval)
 			if err != nil {
 				t.Fatalf("evaluateLocal: %v", err)
 			}
+			stopper.requireEntered(t)
 			if decision == nil {
 				t.Fatal("expected a decision")
 			}
@@ -116,17 +147,20 @@ func TestSensitiveInfoDeniesWhenTheScanIsStopped(t *testing.T) {
 // local denial returns without calling Decide, and is reported on a context
 // that the deadline does not cancel.
 func TestProtectDeniesWhenTheDeadlineStopsTheScan(t *testing.T) {
+	stopper := &scanStopper{}
 	handler := &testDecideHandler{reportCh: make(chan struct{}, 1)}
 	path, h := decidev1alpha1connect.NewDecideServiceHandler(handler)
 	mux := http.NewServeMux()
 	mux.Handle(path, h)
 
+	// NewClient compiles the scan factory, so the deadline below cannot pass
+	// while the guest compiles.
 	client, err := NewClient(Config{
 		Key:                 "ajkey_test",
 		BaseURL:             "http://arcjet.test",
 		HTTPClient:          &http.Client{Transport: handlerTransport{handler: mux}},
 		Log:                 slog.New(slog.DiscardHandler),
-		SensitiveInfoDetect: waitForDone,
+		SensitiveInfoDetect: stopper.detect,
 		Rules: []Rule{
 			SensitiveInfo(SensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{SensitiveInfoEmail}}),
 		},
@@ -136,12 +170,12 @@ func TestProtectDeniesWhenTheDeadlineStopsTheScan(t *testing.T) {
 	}
 	defer client.Close(context.Background())
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
+	ctx := stopper.context(t, false)
 	decision, err := client.ProtectDetails(ctx, ProtectDetails{}, WithSensitiveInfoValue("reach me at user@example.com"))
 	if err != nil {
 		t.Fatalf("ProtectDetails: %v", err)
 	}
+	stopper.requireEntered(t)
 	if !decision.IsDenied() || !decision.IsErrored() {
 		t.Fatalf("decision = %#v, want a denial with an error reason", decision)
 	}
@@ -156,18 +190,21 @@ func TestProtectDeniesWhenTheDeadlineStopsTheScan(t *testing.T) {
 // which the server enforces for a live rule, rather than resultError, which
 // it treats as failing open.
 func TestGuardSensitiveInfoDeniesWhenTheScanIsStopped(t *testing.T) {
-	ctx, detect := stoppedScanContext(t, true)
+	stopper := &scanStopper{}
 	rule, err := GuardSensitiveInfo(GuardSensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{SensitiveInfoEmail}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	eval := newLazyLocalEvaluator(detect)
+	eval := newLazyLocalEvaluator(stopper.detect)
 	defer eval.close(context.Background())
+	warmScanFactory(t, eval)
+	ctx := stopper.context(t, true)
 
 	sub, err := rule.Text("reach me at user@example.com").guardSubmission(ctx, eval)
 	if err != nil {
 		t.Fatal(err)
 	}
+	stopper.requireEntered(t)
 	wire, err := jsonMarshal(sub)
 	if err != nil {
 		t.Fatal(err)
@@ -184,20 +221,64 @@ func TestGuardSensitiveInfoDeniesWhenTheScanIsStopped(t *testing.T) {
 	}
 }
 
+// Guard cannot deliver the computed DENY once the caller's context has ended,
+// because its call to Arcjet runs on the same context. It still denies: a
+// failed Guard call returns DENY with reason ERROR alongside the RPC error.
+func TestGuardDeniesWhenCancellationStopsTheScan(t *testing.T) {
+	stopper := &scanStopper{}
+	handler := &testGuardHandler{resp: &decidev2.GuardResponse{
+		Decision: &decidev2.GuardDecision{Id: "gdec_stopped", Conclusion: decidev2.GuardConclusion_GUARD_CONCLUSION_ALLOW},
+	}}
+	path, h := decidev2connect.NewDecideServiceHandler(handler)
+	mux := http.NewServeMux()
+	mux.Handle(path, h)
+	client, err := NewGuardClient(GuardConfig{
+		Key:                 "ajkey_test",
+		BaseURL:             "http://arcjet.test",
+		HTTPClient:          &http.Client{Transport: handlerTransport{handler: mux}},
+		SensitiveInfoDetect: stopper.detect,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close(context.Background())
+	rule, err := GuardSensitiveInfo(GuardSensitiveInfoOptions{Mode: ModeLive, Deny: []EntityType{SensitiveInfoEmail}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	warmScanFactory(t, client.local)
+	ctx := stopper.context(t, true)
+
+	decision, err := client.Guard(ctx, GuardRequest{
+		Label: "tools.stopped",
+		Rules: []GuardRuleInput{rule.Text("reach me at user@example.com")},
+	})
+	stopper.requireEntered(t)
+	if err == nil {
+		t.Fatal("Guard on a cancelled context: err = nil, want the RPC error")
+	}
+	if decision.Conclusion != ConclusionDeny || decision.Reason != ReasonError {
+		t.Fatalf("decision = %s/%s, want DENY with reason ERROR", decision.Conclusion, decision.Reason)
+	}
+}
+
 // A LOCAL remote-policy input whose scan the context stops is attested as a
 // DENY with nothing detected, like input over the scan limit, rather than
 // LOCAL_POLICY_ERROR.
 func TestRemotePolicyLocalResultDeniesWhenTheScanIsStopped(t *testing.T) {
-	ctx, detect := stoppedScanContext(t, true)
+	stopper := &scanStopper{}
 	policy := &decidev2.GuardLocalPolicyProjection{PolicyId: "policy-id", Revision: "revision-1"}
 	rule := &decidev2.GuardLocalSensitiveInfoRule{EntityFilter: &decidev2.GuardLocalSensitiveInfoRule_EntitiesDeny{
 		EntitiesDeny: &decidev2.EntityList{Entities: []string{"EMAIL"}},
 	}}
-	eval := newLazyLocalEvaluator(detect)
+	eval := newLazyLocalEvaluator(stopper.detect)
 	defer eval.close(context.Background())
+	warmScanFactory(t, eval)
 	runtime := newRemotePolicyRuntime(&blockingPolicyClient{}, "key", "ua", eval, nil)
+	ctx := stopper.context(t, true)
 
 	result := runtime.localResult(ctx, policy, rule, "reach me at user@example.com")
+	stopper.requireEntered(t)
 	if result.GetError() != nil {
 		t.Fatalf("result is an error, which fails open: %#v", result.GetError())
 	}
