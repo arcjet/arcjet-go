@@ -615,9 +615,9 @@ import (
 func main() {
 	// Load the on-device model once. Reuse `backend` for every request.
 	backend, err := rampart.New(rampart.Options{
-		// Optional: raise the per-request character limit (default 4096) if
-		// you need to accept larger payloads. Longer input is denied without
-		// being scanned — see the performance note below.
+		// Optional: lower the per-request character limit (default 100,000)
+		// to deny long input at once. Longer input is denied without being
+		// scanned — see the performance note below.
 		// MaxInputChars: 16384,
 	})
 	if err != nil {
@@ -737,12 +737,15 @@ nothing denied, `Protect` fails open with an `ERROR` decision, so
 > full model pass, or up to four when its text expands to more tokens than the
 > model takes at once, as spaced Korean text can. Two mechanisms bound
 > worst-case cost so a large input cannot become a denial-of-service vector.
-> `Options.MaxInputChars` is a hard character limit; at its default of `4096`
-> a call scans at most ten windows, so about ten model passes for most text and
-> at most forty. Separately, `Detect` honors context cancellation between
-> passes, so the incoming request's context deadline also caps total inference.
-> Raise `MaxInputChars` if you need to accept larger payloads and can afford the
-> latency.
+> `Options.MaxInputChars` is a hard character limit, 100,000 characters by
+> default, as in the JavaScript and Python SDKs. Scanning that much takes
+> seconds: on an Apple M-series laptop, prose took about 0.4 s at 4,096
+> characters and 9.5 s at 100,000. Separately, `Detect` honors context
+> cancellation between passes, so the incoming request's context deadline also
+> caps total inference; under `Protect`'s two-second default deadline that is
+> about 20,000 characters of prose on that laptop, and the rules deny a scan the
+> deadline stops. Lower `MaxInputChars` to deny longer input at once, without
+> scanning it.
 >
 > The `SensitiveInfo` and `GuardSensitiveInfo` rules deny input longer than
 > `MaxInputChars` (counted in Unicode code points) without scanning it, so

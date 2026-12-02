@@ -50,15 +50,21 @@ const DefaultThreshold = 0.5
 // directly gets the first MaxInputChars characters scanned and the rest
 // ignored, with a warning logged.
 //
-// The default is deliberately low because this pure-Go engine makes a large
-// input expensive enough to matter on the request path. 4096 characters is at
-// most ten windows. Most text takes one inference pass per window; text that
-// expands to several tokens per character, such as spaced Korean, takes up to
-// four, so a call makes at most forty passes even when the caller sets no
-// timeout. Raise it via [Options.MaxInputChars] if you need to accept larger
-// payloads and can afford the latency (and prefer to also bound cost with a
-// context deadline).
-const DefaultMaxInputChars = 4096
+// The default, 100,000 characters, matches the JavaScript and Python Rampart
+// backends. Scanning that much takes seconds with this pure-Go engine: on an
+// Apple M-series laptop, prose took about 0.4 s at 4,096 characters, 1.6 s at
+// 16,384 and 9.5 s at 100,000. Most text takes one inference pass per window;
+// text that expands to several tokens per character, such as spaced Korean,
+// takes up to four.
+//
+// Detect stops between passes when its context ends, and the SensitiveInfo and
+// GuardSensitiveInfo rules deny a scan that stops before it finishes. On that
+// laptop, Protect's two-second default deadline therefore covers about 20,000
+// characters of prose, and longer text is denied when the deadline passes.
+// Guard sets no deadline on a local scan, so bound a Guard call with a context
+// deadline. Lower [Options.MaxInputChars] to deny long input at once, without
+// scanning it.
+const DefaultMaxInputChars = 100_000
 
 // Options configures the [New] backend.
 type Options struct {

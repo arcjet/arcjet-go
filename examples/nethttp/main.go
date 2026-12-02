@@ -165,8 +165,11 @@ func hello(aj *arcjet.Client) http.HandlerFunc {
 func submit(aj *arcjet.Client, maxInputChars int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Read the body so we can scan it, capping the size so a large body
-		// can't exhaust memory.
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		// can't exhaust memory. The cap fits any body of up to maxInputChars
+		// characters (each at most utf8.UTFMax bytes), plus one byte, so a
+		// longer body still reaches the length check below.
+		maxBodyBytes := int64(maxInputChars)*utf8.UTFMax + 1
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 		if err != nil {
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
 				"error": "Could not read request body",

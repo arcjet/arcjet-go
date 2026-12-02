@@ -92,19 +92,19 @@ fields are a single window.
 Two mechanisms bound worst-case cost so large input cannot become a
 denial-of-service vector:
 
-- **`Options.MaxInputChars`** (default `4096`) is the hard character limit,
-  counted in Unicode code points. The SDK's `SensitiveInfo` and
-  `GuardSensitiveInfo` rules deny longer input without scanning it, so personal
-  information can't be hidden past the limit. Calling `Detect` directly scans
-  only the first `MaxInputChars` characters and logs a warning. At the default
-  a call scans at most ten 480-character windows: about ten model passes for
-  most text, and at most forty for text that expands to several tokens per
-  character, such as spaced Korean. The default is deliberately low because
-  pure-Go inference makes a large input expensive on the request path. Raise
-  it if you need to accept larger payloads and can afford the latency. For
-  longer text, or to detect PHI, use the server-side sensitive information
-  detector in an agent guard policy instead (see the
-  [SDK README](../../README.md)).
+- **`Options.MaxInputChars`** (default `100000`, as in the JavaScript and
+  Python SDKs) is the hard character limit, counted in Unicode code points. The
+  SDK's `SensitiveInfo` and `GuardSensitiveInfo` rules deny longer input
+  without scanning it, so personal information can't be hidden past the limit.
+  Calling `Detect` directly scans only the first `MaxInputChars` characters and
+  logs a warning. Text is scanned in 480-character windows: one model pass each
+  for most text, and up to four for text that expands to several tokens per
+  character, such as spaced Korean. Pure-Go inference makes a large input
+  expensive on the request path: on an Apple M-series laptop, prose took about
+  0.4 s at 4,096 characters, 1.6 s at 16,384 and 9.5 s at 100,000. Lower the
+  limit to deny long input at once, without scanning it. For longer text, or to
+  detect PHI, use the server-side sensitive information detector in an agent
+  guard policy instead (see the [SDK README](../../README.md)).
 - **Context cancellation** — `Detect` checks the context between windows, so a
   request deadline (`context.WithTimeout`, or the incoming `*http.Request`
   context) caps total inference regardless of input length. If the context
