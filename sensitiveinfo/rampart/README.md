@@ -107,8 +107,9 @@ denial-of-service vector:
   [SDK README](../../README.md)).
 - **Context cancellation** — `Detect` checks the context between windows, so a
   request deadline (`context.WithTimeout`, or the incoming `*http.Request`
-  context) caps total inference regardless of input length. On cancellation the
-  rule fails open, like any other scan error.
+  context) caps total inference regardless of input length. If the context
+  ends before the scan finishes, the SDK's `SensitiveInfo` and
+  `GuardSensitiveInfo` rules deny the request.
 
 Inference is memory-bound rather than compute-bound at high core counts, so it
 scales sublinearly with cores; per-window latency, not throughput, is what
