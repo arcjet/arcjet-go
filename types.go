@@ -307,14 +307,18 @@ type Decision struct {
 	Warnings []Warning
 }
 
-// IsAllowed reports whether the request should proceed.
+// IsAllowed reports whether Arcjet allowed the request: the conclusion is
+// ALLOW.
 //
-// ERROR conclusions are treated as allowed so Protect fails open: if Arcjet
-// cannot reach a decision, traffic continues. This matches
-// ArcjetErrorDecision.isAllowed() in the JavaScript SDK. Use [Decision.IsErrored]
-// to distinguish a real allow from a fail-open error.
+// An ERROR decision is neither allowed nor denied: [Decision.IsAllowed] and
+// [Decision.IsDenied] are both false, and [Decision.IsErrored] is true.
+// Protect returns one when it cannot reach Arcjet, so a caller that blocks
+// only when IsDenied is true lets that request through. To treat an ERROR
+// decision as allowed, check d.IsAllowed() || d.Conclusion == ConclusionError.
+// Do not use IsErrored for this: it is also true for a denial with an error
+// reason, such as text over a sensitive-info scan limit.
 func (d Decision) IsAllowed() bool {
-	return d.Conclusion == ConclusionAllow || d.Conclusion == ConclusionError
+	return d.Conclusion == ConclusionAllow
 }
 
 // IsDenied reports whether Arcjet denied the request.

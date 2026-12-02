@@ -26,11 +26,13 @@
 // closed by default when policy cannot be evaluated, and is the helper to
 // prefer for a consequential effect such as a tool call or a job.
 //
-// Protect and Guard are designed to fail open: if the service is
-// unavailable, they return an error together with a usable decision, and the
-// caller should continue serving. Protect synthesizes an ERROR-conclusion
-// Decision (IsAllowed and IsErrored are both true); Guard synthesizes an
-// ALLOW carrying a TRANSPORT_ERROR result.
+// Protect is designed to fail open: if the service is unavailable, it
+// returns an error together with a usable ERROR-conclusion Decision. That
+// decision is neither allowed nor denied (IsErrored is true; IsAllowed and
+// IsDenied are false), so a caller that blocks only when IsDenied is true
+// continues serving. Guard fails closed: when it cannot obtain a verdict for
+// a live rule, it returns DENY with reason ERROR, together with the error
+// when the call to Arcjet failed.
 //
 // Protect applies a 2s deadline when the incoming context has none (4s when
 // an email rule is configured). A caller-supplied deadline is never shortened.

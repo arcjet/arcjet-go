@@ -168,8 +168,10 @@ func TestDecisionAndErrorHelpers(t *testing.T) {
 	if !(Decision{Conclusion: ConclusionAllow}).IsAllowed() {
 		t.Fatal("allow helper failed")
 	}
-	if !(Decision{Conclusion: ConclusionError}).IsAllowed() {
-		t.Fatal("error conclusion should fail open (IsAllowed)")
+	// An ERROR decision fails open by not denying, and is not allowed:
+	// IsAllowed means Arcjet said yes.
+	if errored := (Decision{Conclusion: ConclusionError}); errored.IsAllowed() || errored.IsDenied() || !errored.IsErrored() {
+		t.Fatal("error conclusion should be errored, and neither allowed nor denied")
 	}
 	if !(Decision{Conclusion: ConclusionChallenge}).IsChallenged() {
 		t.Fatal("challenge helper failed")

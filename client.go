@@ -629,8 +629,8 @@ func (c *Client) ProtectDetails(ctx context.Context, details ProtectDetails, opt
 	resp, err := c.decideClient.Decide(ctx, req)
 	if err != nil {
 		// Fail open: return a usable ERROR decision alongside the transport
-		// error so IsAllowed()/IsErrored() are meaningful even if the caller
-		// ignores err. Programmer errors (nil client, nil request) still
+		// error, never a denial, so IsDenied()/IsErrored() are meaningful even
+		// if the caller ignores err. Programmer errors (nil client, nil request) still
 		// return the zero Decision.
 		return withProtectWarnings(protectErrorDecision(err), warnings), err
 	}
@@ -1280,8 +1280,8 @@ func protectTimeout(rules []Rule) time.Duration {
 }
 
 // protectErrorDecision synthesizes a fail-open ERROR decision for a
-// transport failure. Conclusion is ERROR so IsErrored() is true; IsAllowed()
-// treats ERROR as allowed, matching ArcjetErrorDecision in arcjet-js.
+// transport failure. Conclusion is ERROR, so IsErrored() is true and
+// IsAllowed() and IsDenied() are both false.
 //
 // Results contains one synthesized ERROR entry, not one per configured rule:
 // no rules ran, so there are no rule IDs to attach. Callers correlating

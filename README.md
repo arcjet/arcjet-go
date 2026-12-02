@@ -1957,8 +1957,8 @@ decision, err := aj.Protect(r.Context(), r)
 
 // Top-level checks.
 decision.IsDenied()    // true if any LIVE rule denied the request
-decision.IsAllowed()   // true if all rules allowed the request
-decision.IsErrored()   // true if Arcjet encountered an error (fails open)
+decision.IsAllowed()   // true if Arcjet allowed the request (false on an error)
+decision.IsErrored()   // true if Arcjet encountered an error
 
 // Branch on reason for actionable error responses. Only branch on reasons that
 // produce a different response — a SHIELD arm returning 403 when the default
@@ -1978,8 +1978,12 @@ for _, result := range decision.Results {
 
 ### Error handling
 
-Arcjet is designed to fail open — if the service is unavailable, requests are
-allowed through. Check for errors explicitly if your use case requires it:
+`Protect` is designed to fail open: if the service is unavailable, it returns
+an `ERROR` decision together with the error. An `ERROR` decision is neither
+allowed nor denied (`IsErrored()` is true, `IsAllowed()` and `IsDenied()` are
+false), so code that blocks only when `IsDenied()` is true lets the request
+through, and code that serves only when `IsAllowed()` is true blocks it. Check
+for errors explicitly if your use case requires it:
 
 ```go
 decision, err := aj.Protect(r.Context(), r)

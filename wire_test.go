@@ -142,8 +142,8 @@ func TestDecisionFromProtoNilFailsToError(t *testing.T) {
 	if !d.IsErrored() {
 		t.Error("nil proto should produce an error decision")
 	}
-	if !d.IsAllowed() {
-		t.Error("ERROR conclusion should fail open")
+	if d.IsAllowed() || d.IsDenied() {
+		t.Error("ERROR conclusion should be neither allowed nor denied")
 	}
 }
 
