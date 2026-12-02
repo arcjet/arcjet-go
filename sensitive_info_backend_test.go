@@ -630,6 +630,11 @@ func TestProtectSensitiveInfoScanFailure(t *testing.T) {
 		}, wantDeny: true},
 		{name: "nothing known", mode: ModeLive, err: &SensitiveInfoIncompleteScanError{Err: cause}, wantErrored: true},
 		{name: "backend error", mode: ModeLive, err: cause, wantErrored: true},
+		// Rampart's shape when the request's context ends mid-scan: an
+		// incomplete scan that found nothing, wrapping the context error.
+		{name: "stopped by its context, nothing known", mode: ModeLive, err: &SensitiveInfoIncompleteScanError{
+			Err: errors.Join(fmt.Errorf("model failed: %w", context.DeadlineExceeded)),
+		}, wantDeny: true},
 		{name: "dry run", mode: ModeDryRun, err: cause},
 		{name: "dry run known denial", mode: ModeDryRun, err: &SensitiveInfoIncompleteScanError{
 			Denied: []DetectedSensitiveInfoEntity{{Start: 0, End: 5, Type: SensitiveInfoGivenName}}, Err: cause,
