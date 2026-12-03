@@ -1573,8 +1573,8 @@ func TestProtectTransportFailureViaProtectEntryPoint(t *testing.T) {
 
 func assertProtectTransportFailureDecision(t *testing.T, d Decision) {
 	t.Helper()
-	if !d.IsAllowed() {
-		t.Errorf("expected fail-open allow, got conclusion %q", d.Conclusion)
+	if d.IsAllowed() || d.IsDenied() {
+		t.Errorf("expected a fail-open decision that is neither allowed nor denied, got conclusion %q", d.Conclusion)
 	}
 	if !d.IsErrored() {
 		t.Error("expected IsErrored on a transport-failure decision")

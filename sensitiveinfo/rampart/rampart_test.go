@@ -218,6 +218,14 @@ func TestNewDefaults(t *testing.T) {
 	}
 }
 
+// The default limit matches the JavaScript and Python Rampart backends, which
+// both default to 100,000 characters.
+func TestDefaultMaxInputCharsMatchesTheOtherSDKs(t *testing.T) {
+	if DefaultMaxInputChars != 100_000 {
+		t.Fatalf("DefaultMaxInputChars = %d, want 100,000 as in the JavaScript and Python SDKs", DefaultMaxInputChars)
+	}
+}
+
 // MaxInputChars reports the configured limit, so the SDK's rules can deny
 // longer input, with zero or a negative value meaning the default and no
 // upper ceiling.
