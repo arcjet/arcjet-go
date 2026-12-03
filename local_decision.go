@@ -284,19 +284,27 @@ func (e *localEvaluator) detectSensitiveInfo(ctx context.Context, opts Sensitive
 	}
 	outcome, err := e.scanSensitiveInfo(ctx, protectOpts.SensitiveInfoValue, opts.Allow, opts.Deny, opts.Backend, opts.ContextWindowSize)
 	if err != nil {
-		// A dry-run rule enforces nothing, so its failure is reported like any
-		// other; only a live rule needs the known denials enforced.
-		if len(outcome.Denied) == 0 || normalizeMode(opts.Mode) != ModeLive {
-			return nil, err
+		// A live scan that failed part way denies what it found, with the
+		// failure as the reason, so it is reported without letting a known
+		// denial through. The message is fixed: the decision is reported to
+		// Arcjet, and a backend's error can quote the scanned value.
+		if len(outcome.Denied) > 0 && normalizeMode(opts.Mode) == ModeLive {
+			reason := &decidev1.Reason{Reason: &decidev1.Reason_Error{
+				Error: &decidev1.ErrorReason{Message: sensitiveInfoFailureMessage},
+			}}
+			return localDeny("local_sensitive_info", opts.Mode, 0, reason), nil
 		}
-		// The scan failed part way: deny what it found, with the failure as
-		// the reason, so it is reported without letting a known denial through.
-		// The message is fixed: the decision is reported to Arcjet, and a
-		// backend's error can quote the scanned value.
-		reason := &decidev1.Reason{Reason: &decidev1.Reason_Error{
-			Error: &decidev1.ErrorReason{Message: sensitiveInfoFailureMessage},
-		}}
-		return localDeny("local_sensitive_info", opts.Mode, 0, reason), nil
+		// A scan the context stopped denies. A live local denial returns
+		// without calling Decide, so it takes effect although the deadline
+		// has passed.
+		if message, stopped := checkSensitiveInfoScanStopped(e.logger(), err); stopped {
+			reason := &decidev1.Reason{Reason: &decidev1.Reason_Error{
+				Error: &decidev1.ErrorReason{Message: message},
+			}}
+			return localDeny("local_sensitive_info", opts.Mode, 0, reason), nil
+		}
+		// Any other failure is reported like any other rule error.
+		return nil, err
 	}
 	if len(outcome.Denied) == 0 {
 		return nil, nil

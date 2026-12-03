@@ -2,6 +2,7 @@ package arcjet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"unicode/utf8"
@@ -140,11 +141,12 @@ type SensitiveInfoBackendLimiter interface {
 // deny longer input without scanning it, as they do for a backend that
 // implements [SensitiveInfoBackendLimiter].
 //
-// The analyzer runs with a fixed memory cap. Text of one-character words
-// separated by spaces needs the most memory per character of any text
-// measured, and fails to scan past about 16.0 million characters; this limit
-// is half that.
-const BundledSensitiveInfoMaxInputChars = 8 << 20
+// A scan that its context stops before it finishes is denied, so this limit
+// keeps a scan of the densest text measured, one-character words separated by
+// spaces, under half of Protect's two-second default deadline on a current
+// laptop CPU. The analyzer's memory cap alone would allow about sixteen times
+// as many characters.
+const BundledSensitiveInfoMaxInputChars = 1 << 20
 
 // sensitiveInfoOversize describes input longer than the limit of a backend or
 // of the bundled analyzer. It holds only the counts, never the text.
@@ -196,6 +198,27 @@ func checkSensitiveInfoLimit(log *slog.Logger, backend SensitiveInfoBackend, tex
 			"characters", chars, "limit", limit)
 	}
 	return sensitiveInfoOversize{chars: chars, limit: limit, bundled: bundled}, true
+}
+
+// checkSensitiveInfoScanStopped reports whether a scan error means the scan's
+// context ended before the scan finished, logging one warning to log when it
+// did. The returned message names only the context error, never the text.
+//
+// The sensitive-info rules deny such a scan rather than skip it: the text
+// never reaches Decide, so a skipped rule would let the request through
+// unchecked. A scan's other errors are not covered.
+func checkSensitiveInfoScanStopped(log *slog.Logger, err error) (string, bool) {
+	var cause error
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		cause = context.DeadlineExceeded
+	case errors.Is(err, context.Canceled):
+		cause = context.Canceled
+	default:
+		return "", false
+	}
+	log.Warn("arcjet: sensitive info scan did not finish before its context ended; denying", "cause", cause.Error())
+	return "sensitive info scan did not finish: " + cause.Error(), true
 }
 
 // nativeSensitiveInfoTypes is the set of entity types the bundled WebAssembly

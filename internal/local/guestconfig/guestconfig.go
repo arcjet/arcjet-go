@@ -11,8 +11,8 @@ import "github.com/tetratelabs/wazero"
 // Guest memory grows with the text scanned, so this limit sets the largest
 // text a DetectSensitiveInfo or Redact call can handle; a larger one returns
 // an error. The sensitive-info rules never pass DetectSensitiveInfo more than
-// arcjet.BundledSensitiveInfoMaxInputChars characters, half the most that
-// scans under this limit. Redact has no such limit. Measured peak memory after
+// arcjet.BundledSensitiveInfoMaxInputChars characters, a sixteenth of the
+// most that scans under this limit. Redact has no such limit. Measured peak memory after
 // one call on a fresh instance, for 8 MiB of text:
 //
 //   - prose mixed with emails, card numbers, phone numbers and IP addresses:

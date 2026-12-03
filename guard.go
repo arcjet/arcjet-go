@@ -1043,6 +1043,13 @@ type GuardSensitiveInfoRule struct {
 }
 
 // GuardSensitiveInfo creates a local Guard sensitive information rule.
+//
+// A scan that the Guard call's context stops before it finishes is submitted
+// as a computed DENY with nothing detected, as is text over the scan limit.
+// Guard bounds only its call to Arcjet with a default deadline, so a scan
+// stops only at the caller's own deadline or cancellation. That ended context
+// also stops the call to Arcjet, so [GuardClient.Guard] then returns DENY with
+// reason ERROR and the call's error, as for any failed call.
 func GuardSensitiveInfo(opts GuardSensitiveInfoOptions) (*GuardSensitiveInfoRule, error) {
 	base, err := newGuardRuleBase(opts.Mode, opts.Label, opts.Metadata)
 	if err != nil {
@@ -1118,17 +1125,21 @@ func (r *GuardSensitiveInfoRule) Text(text string) GuardRuleInput {
 		case len(deny) > 0:
 			payload["configEntitiesDeny"] = map[string]any{"entities": stringSlice(deny)}
 		}
-		if _, over := checkSensitiveInfoLimit(eval.logger(), backend, text); over {
-			// Deny rather than scan a prefix: the text past the limit would go
-			// unscanned. A computed DENY is enforced by the server when the rule
-			// is live; resultError would fail open.
+		// A computed DENY with nothing detected is enforced by the server when
+		// the rule is live; resultError would fail open.
+		unscannedDenial := func() guardRuleSubmissionWire {
 			payload["resultComputed"] = map[string]any{
 				"conclusion":          guardConclusion(ConclusionDeny),
 				"detected":            false,
 				"detectedEntityTypes": []string{},
 			}
 			payload["resultDurationMs"] = uint64(0)
-			return r.base.submission(map[string]any{"localSensitiveInfo": payload}), nil
+			return r.base.submission(map[string]any{"localSensitiveInfo": payload})
+		}
+		if _, over := checkSensitiveInfoLimit(eval.logger(), backend, text); over {
+			// Deny rather than scan a prefix: the text past the limit would go
+			// unscanned.
+			return unscannedDenial(), nil
 		}
 		outcome, err := eval.scanSensitiveInfo(ctx, text, allow, deny, backend, 0)
 		if err != nil && len(outcome.Denied) > 0 {
@@ -1136,6 +1147,9 @@ func (r *GuardSensitiveInfoRule) Text(text string) GuardRuleInput {
 			// failure, rather than report an error the server fails open on.
 			eval.logger().Warn("arcjet: sensitive info scan incomplete; denying what it found")
 			err = nil
+		}
+		if _, stopped := checkSensitiveInfoScanStopped(eval.logger(), err); stopped {
+			return unscannedDenial(), nil
 		}
 		if err != nil {
 			// The message is fixed because a scan error can carry the scanned

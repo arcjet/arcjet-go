@@ -770,10 +770,20 @@ nothing denied, `Protect` fails open with an `ERROR` decision, so
 
 Without a backend, the SDK's bundled analyzer detects emails, phone numbers, IP
 addresses and credit card numbers. It scans at most
-`arcjet.BundledSensitiveInfoMaxInputChars` (8,388,608) characters, and the
+`arcjet.BundledSensitiveInfoMaxInputChars` (1,048,576) characters, and the
 `SensitiveInfo` and `GuardSensitiveInfo` rules deny longer input without
 scanning it, as described above for `MaxInputChars`. Each byte that is not valid
 UTF-8 counts as one character.
+
+A bundled scan stops when the call's context ends: at the caller's deadline or
+cancellation, or at Protect's default deadline when the context has none (two
+seconds, or four with an email rule). The rules deny a scan that stops before
+it finishes, as they deny text over the limit, so text that takes too long to
+scan is not let through. `SensitiveInfo` returns that denial from `Protect`
+itself, with an error reason naming the context error. `GuardSensitiveInfo`
+submits it as a computed `DENY`, but a context that ended also stops `Guard`'s
+call to Arcjet, so `Guard` returns `DENY` with reason `ERROR` and the call's
+error instead, as for any failed call.
 
 See the [module README](./sensitiveinfo/rampart/README.md) for the full entity
 list and details.
