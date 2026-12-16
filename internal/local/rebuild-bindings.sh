@@ -16,8 +16,7 @@
 #     ./internal/local/rebuild-bindings.sh --from-monorepo [path-to-arcjet]
 #
 # gravity is pinned in mise.toml; run `mise install` first (or install it with
-# `cargo install --git https://github.com/arcjet/gravity \
-#   --rev df73d2dae7015489681c9953ea3179bf54c5d1cb --locked`).
+# `cargo install arcjet-gravity --version 0.1.0 --locked`).
 set -euo pipefail
 
 cd "$(dirname "$0")/../.." # repo root
@@ -36,7 +35,7 @@ if command -v mise >/dev/null 2>&1; then
 fi
 if ! "${gravity[@]}" --version >/dev/null 2>&1; then
 	echo "error: gravity not found. Run 'mise install' (see mise.toml) or install it with" >&2
-	echo "  cargo install --git https://github.com/arcjet/gravity --rev df73d2dae7015489681c9953ea3179bf54c5d1cb --locked" >&2
+	echo "  cargo install arcjet-gravity --version 0.1.0 --locked" >&2
 	exit 1
 fi
 

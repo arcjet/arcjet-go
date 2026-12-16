@@ -40,8 +40,8 @@ needed (unlike `jsreq`).
   the `list<option<sensitive-info-entity>>` import-chain return type (gravity
   issue #9). The pinned `26c61be9` ref panics with
   `TODO(#9): handle return type - Slice(ValueOrOk(Interface))`. Gravity added
-  it in `fe2e11f` ("support variants, options, enum lift"), and the pin in the
-  top-level `mise.toml` is later than that.
+  it in `fe2e11f` ("support variants, options, enum lift"); the 0.1.0 release
+  pinned in the top-level `mise.toml` includes it.
 - `imports.go` adapts the public detect/replace callbacks to the generated
   `IRedactCustomRedact` interface and applies fail-open defaults. The custom
   detect callback must return exactly one slot per input token — the component
