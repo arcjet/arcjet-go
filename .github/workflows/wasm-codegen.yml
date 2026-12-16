@@ -70,7 +70,7 @@ jobs:
           cache-dependency-path: go.sum
 
       - name: Install pinned tooling (gravity)
-        # Builds the cargo-pinned gravity from mise.toml and caches it across runs.
+        # Builds the arcjet-gravity crate pinned in mise.toml and caches it across runs.
         uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
 
       - name: Verify wasm bindings are up-to-date
