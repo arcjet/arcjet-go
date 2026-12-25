@@ -3,10 +3,10 @@
 # when rebuilding those bindings — the SDK itself builds and tests with the Go
 # toolchain alone, so most contributors never need mise.
 #
-# Pinned to the gravity commit whose codegen produced the committed bindings.
-# Its generated factory constructor takes a wazero.RuntimeConfig, every
+# Pinned to the arcjet-gravity release on crates.io whose codegen produced the
+# committed bindings. Its generated factory constructor takes a wazero.RuntimeConfig, every
 # generated export returns an error rather than panicking on a guest trap, and
 # the host code validates guest-supplied strings and lengths.
-[tools."cargo:https://github.com/arcjet/gravity"]
-version = "rev:df73d2dae7015489681c9953ea3179bf54c5d1cb"
+[tools."cargo:arcjet-gravity"]
+version = "0.1.0"
 locked = true
