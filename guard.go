@@ -24,11 +24,11 @@ import (
 
 // GuardConfig configures a GuardClient.
 type GuardConfig struct {
-	// Key is the Arcjet site key. If empty, ARCJET_KEY is used. This matches
-	// [NewClient] and is the intended Go policy: process configuration belongs
-	// in the environment. The JavaScript Guard SDK never reads environment
-	// variables; the Python Guard SDK requires an explicit key. A project key
-	// (aj_prj_key_) is supported only for Capture.
+	// Key is the Arcjet actor key (ajkey_). If empty, ARCJET_KEY is used. This
+	// matches [NewClient] and is the intended Go policy: process configuration
+	// belongs in the environment. The JavaScript Guard SDK never reads
+	// environment variables; the Python Guard SDK requires an explicit key. A
+	// project key (aj_prj_key_) is supported only for Capture.
 	Key string
 	// HTTPClient is the client used for Arcjet RPCs. If nil, http.DefaultClient
 	// is used, which honors the standard HTTP_PROXY, HTTPS_PROXY, and NO_PROXY

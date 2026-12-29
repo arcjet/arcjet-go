@@ -42,7 +42,7 @@ const (
 
 // Config configures a request protection Client.
 type Config struct {
-	// Key is the Arcjet site key (ajkey_), not a project key (aj_prj_key_). If
+	// Key is the Arcjet actor key (ajkey_), not a project key (aj_prj_key_). If
 	// empty, ARCJET_KEY is used.
 	Key string
 	// Rules are the request protection rules evaluated for each request.
