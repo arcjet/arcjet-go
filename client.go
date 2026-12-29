@@ -967,9 +967,12 @@ func hasTrustAllProxy(proxies []trustedProxy) bool {
 // would trust whatever the original client wrote in. Unlike the JavaScript and
 // Python SDKs, which skip private entries, this can return a private address.
 //
+// When the header has no usable entry, RemoteAddr is returned. Other forwarding
+// headers are not read from a trusted proxy.
+//
 // If RemoteAddr is a public address and is not a trusted proxy, it wins over
-// forwarding headers. Otherwise common forwarding headers are used as a
-// best-effort fallback and marked unverified, and then RemoteAddr itself.
+// forwarding headers. If RemoteAddr is missing or non-public, common forwarding
+// headers are used as a best-effort fallback and marked unverified.
 func clientIP(r *http.Request, proxies []trustedProxy, platform hostingPlatform) string {
 	return clientIPDetails(r, proxies, platform).IP
 }
@@ -994,7 +997,9 @@ func clientIPDetails(r *http.Request, proxies []trustedProxy, platform hostingPl
 			}
 			return ClientIPDetails{IP: ip, Provenance: provenance, Verified: verified, Header: "x-forwarded-for"}
 		}
-	} else if isPublicIP(remote) {
+		return ClientIPDetails{IP: remote, Provenance: ClientIPProvenanceDirect, Verified: true}
+	}
+	if isPublicIP(remote) {
 		return ClientIPDetails{IP: remote, Provenance: ClientIPProvenanceDirect, Verified: true}
 	}
 	if ip, header := unverifiedHeaderIP(r.Header, proxies); ip != "" {
