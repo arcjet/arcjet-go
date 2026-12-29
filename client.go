@@ -601,7 +601,7 @@ func (c *Client) ProtectDetails(ctx context.Context, details ProtectDetails, opt
 	// open.
 	warnings = append(warnings, enforceMetadataBudget([]map[string]string{metadataJSON})...)
 	localWarnings := warningsToProtoV1(warnings)
-	deferBotRules := c.hasSignedBotRule && hasSignatureInput(details.Headers)
+	deferBotRules := c.hasSignedBotRule && hasSignatureAttempt(details.Headers)
 
 	local, failures := c.evaluateLocal(ctx, details, options, fingerprints, deferBotRules)
 	if local.liveDeny() {
