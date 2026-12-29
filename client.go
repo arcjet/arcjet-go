@@ -172,7 +172,7 @@ func NewClient(cfg Config) (*Client, error) {
 		logger.Warn("Arcjet proxy configuration trusts an entire IP address family; use the narrowest proxy CIDRs possible", "trust_all", true)
 	}
 	if isProjectKey(key) {
-		logger.Warn("Arcjet key is a project key (aj_prj_key_), so Arcjet will reject Protect calls; use an actor key (ajkey_) instead")
+		logger.Warn("Arcjet key is a project key (aj_prj_key_), which Protect does not support; use an actor key (ajkey_) instead")
 	}
 	platform := detectPlatform(os.Getenv)
 	if cfg.Platform != "" {
@@ -213,8 +213,8 @@ func NewClient(cfg Config) (*Client, error) {
 	}, nil
 }
 
-// isProjectKey reports whether key is a project key. Arcjet accepts those for
-// capture and telemetry, but rejects them for Protect and Guard.
+// isProjectKey reports whether key is a project key. Those are supported for
+// capture and telemetry, but not for Protect and Guard.
 func isProjectKey(key string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(key)), "aj_prj_key_")
 }
