@@ -42,7 +42,8 @@ const (
 
 // Config configures a request protection Client.
 type Config struct {
-	// Key is the Arcjet site key. If empty, ARCJET_KEY is used.
+	// Key is the Arcjet site key (ajkey_), not a project key (aj_prj_key_). If
+	// empty, ARCJET_KEY is used.
 	Key string
 	// Rules are the request protection rules evaluated for each request.
 	Rules []Rule
@@ -170,6 +171,9 @@ func NewClient(cfg Config) (*Client, error) {
 	if hasTrustAllProxy(proxies) {
 		logger.Warn("Arcjet proxy configuration trusts an entire IP address family; use the narrowest proxy CIDRs possible", "trust_all", true)
 	}
+	if isProjectKey(key) {
+		logger.Warn("Arcjet key is a project key (aj_prj_key_), so Arcjet will reject Protect calls; use an actor key (ajkey_) instead")
+	}
 	platform := detectPlatform(os.Getenv)
 	if cfg.Platform != "" {
 		p, ok := cfg.Platform.toHostingPlatform()
@@ -207,6 +211,12 @@ func NewClient(cfg Config) (*Client, error) {
 		log:              logger,
 		ipWarning:        &clientIPWarningState{},
 	}, nil
+}
+
+// isProjectKey reports whether key is a project key. Arcjet accepts those for
+// capture and telemetry, but rejects them for Protect and Guard.
+func isProjectKey(key string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(key)), "aj_prj_key_")
 }
 
 // collectRuleIDs precomputes each rule's cache namespace once at client
