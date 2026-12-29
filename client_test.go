@@ -1847,3 +1847,19 @@ func TestLatin1MapIfInvalidUTF8KeepsValidKeyOnCollision(t *testing.T) {
 		t.Fatalf("valid map changed: %q", got)
 	}
 }
+
+func TestNewClientWarnsForProjectKey(t *testing.T) {
+	for key, want := range map[string]int{
+		"aj_prj_key_test": 1,
+		"AJ_PRJ_KEY_TEST": 1,
+		"ajkey_test":      0,
+	} {
+		var logs bytes.Buffer
+		if _, err := NewClient(Config{Key: key, Log: slog.New(slog.NewJSONHandler(&logs, nil))}); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Count(logs.String(), "project key"); got != want {
+			t.Fatalf("key %q: warning count = %d, want %d, logs = %s", key, got, want, logs.String())
+		}
+	}
+}

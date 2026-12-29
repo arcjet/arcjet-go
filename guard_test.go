@@ -1,9 +1,11 @@
 package arcjet
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -1563,5 +1565,34 @@ func TestGuardSendsInvalidUTF8RequestStringsAsLatin1(t *testing.T) {
 	}
 	if actor != "user\xff" || list[1] != "bad\xfe" {
 		t.Fatalf("caller's values were modified: actor %q, list %q", actor, list)
+	}
+}
+
+func TestGuardWarnsOnceForProjectKey(t *testing.T) {
+	previous := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	for key, want := range map[string]int{"aj_prj_key_test": 1, "ajkey_test": 0} {
+		var logs bytes.Buffer
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+		client, err := NewGuardClient(GuardConfig{
+			Key:     key,
+			BaseURL: "http://127.0.0.1:0",
+			// Not the default transport, which caches the proxy environment
+			// that TestDefaultClientHonorsProxyEnv needs to read first.
+			HTTPClient: &http.Client{Transport: &http.Transport{}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Capture accepts project keys, so creating the client must not warn.
+		if logs.Len() != 0 {
+			t.Fatalf("key %q: logged on creation: %s", key, logs.String())
+		}
+		for range 2 {
+			_, _ = client.Guard(context.Background(), GuardRequest{Label: "test"})
+		}
+		if got := strings.Count(logs.String(), "project key"); got != want {
+			t.Fatalf("key %q: warning count = %d, want %d, logs = %s", key, got, want, logs.String())
+		}
 	}
 }
