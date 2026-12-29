@@ -208,8 +208,8 @@ func assistantTextUpdate(text string) *agent.ResponseUpdate {
 // own tool loop installed, the way every real provider does.
 func newAgent(runner *scriptedRunner, cfg agent.Config) *agent.Agent {
 	return agent.New(agent.ProviderConfig{
-		Run:         runner.Run,
-		Middlewares: []agent.Middleware{toolautocall.New(toolautocall.Config{})},
+		Run:     runner.Run,
+		RunLoop: toolautocall.New(toolautocall.Config{}),
 	}, cfg)
 }
 

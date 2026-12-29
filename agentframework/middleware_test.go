@@ -358,7 +358,10 @@ func TestGuardMiddlewareIgnoresSessionServiceID(t *testing.T) {
 	decide := &fakeDecide{resp: allowResponse()}
 	client := newTestClient(t, decide)
 	mw, _ := GuardMiddleware(client, MiddlewareConfig{Inbound: inboundPolicy(t)})
-	runner := &scriptedRunner{turns: [][]*agent.ResponseUpdate{{assistantTextUpdate("ok")}}}
+	// A provider that manages history must return its conversation ID.
+	reply := assistantTextUpdate("ok")
+	reply.ConversationID = new("resp_abc123")
+	runner := &scriptedRunner{turns: [][]*agent.ResponseUpdate{{reply}}}
 	a := newAgent(runner, agent.Config{Middlewares: []agent.Middleware{mw}})
 	session, err := a.CreateSession(t.Context())
 	if err != nil {

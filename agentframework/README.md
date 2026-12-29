@@ -13,7 +13,8 @@ tool calls and agent runs with [Arcjet Guard](../README.md#arcjet-guard).
 
 ## Install
 
-Requires Go 1.26 (the framework's floor).
+Requires Go 1.26 (the framework's floor) and `agent-framework-go` v0.4.0 or
+later. For v0.1.0 to v0.3.1, use `agentframework` v0.1.0.
 
 ```sh
 go get github.com/arcjet/arcjet-go@latest github.com/arcjet/arcjet-go/agentframework@latest
