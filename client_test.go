@@ -1167,12 +1167,12 @@ func TestSharedClientIPCases(t *testing.T) {
 	}
 	var doc struct {
 		Cases []struct {
-			Name    string            `json:"name"`
-			Peer    string            `json:"peer"`
-			Headers map[string]string `json:"headers"`
-			Proxies []string          `json:"proxies"`
-			Want    result            `json:"want"`
-			Go      *result           `json:"go"`
+			Name    string         `json:"name"`
+			Peer    string         `json:"peer"`
+			Headers map[string]any `json:"headers"`
+			Proxies []string       `json:"proxies"`
+			Want    result         `json:"want"`
+			Go      *result        `json:"go"`
 		} `json:"cases"`
 	}
 	data, err := os.ReadFile("testdata/client-ip-cases.json")
@@ -1197,7 +1197,16 @@ func TestSharedClientIPCases(t *testing.T) {
 				req.RemoteAddr = net.JoinHostPort(tt.Peer, "1234")
 			}
 			for name, value := range tt.Headers {
-				req.Header.Set(name, value)
+				switch value := value.(type) {
+				case string:
+					req.Header.Add(name, value)
+				case []any:
+					for _, line := range value {
+						req.Header.Add(name, line.(string))
+					}
+				default:
+					t.Fatalf("unsupported value for header %q: %v", name, value)
+				}
 			}
 			want := tt.Want
 			if tt.Go != nil {
