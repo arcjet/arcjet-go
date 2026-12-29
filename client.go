@@ -923,7 +923,11 @@ func parseTrustedProxies(values []string) ([]trustedProxy, error) {
 			return nil, fmt.Errorf("arcjet: %w: empty value", ErrInvalidProxy)
 		}
 		if ip, network, err := net.ParseCIDR(value); err == nil {
-			network.IP = ip
+			// Candidates are matched as IPv4, so a range inside ::ffff:0:0/96
+			// has to become the IPv4 range it stands for.
+			if ones, bits := network.Mask.Size(); bits == 128 && ones >= 96 && ip.To4() != nil {
+				network = &net.IPNet{IP: network.IP.To4(), Mask: net.CIDRMask(ones-96, 32)}
+			}
 			proxies = append(proxies, trustedProxy{network: network})
 			continue
 		}
@@ -958,14 +962,14 @@ func hasTrustAllProxy(proxies []trustedProxy) bool {
 //
 // Otherwise, when the direct peer (RemoteAddr) is a configured trusted proxy,
 // the X-Forwarded-For header is walked right-to-left and the first entry that
-// is itself not a trusted proxy is returned. This matches @arcjet/ip's findIp
-// behavior — the rightmost untrusted entry is the closest hop our proxies
-// observed and is the hardest for the user to spoof. Walking left-to-right
-// instead would trust whatever the original client wrote in.
+// is itself not a trusted proxy is returned — the closest hop our proxies
+// observed and the hardest for the user to spoof. Walking left-to-right instead
+// would trust whatever the original client wrote in. Unlike the JavaScript and
+// Python SDKs, which skip private entries, this can return a private address.
 //
 // If RemoteAddr is a public address and is not a trusted proxy, it wins over
-// forwarding headers. If RemoteAddr is missing or non-public, common forwarding
-// headers are used as a best-effort fallback and marked unverified.
+// forwarding headers. Otherwise common forwarding headers are used as a
+// best-effort fallback and marked unverified, and then RemoteAddr itself.
 func clientIP(r *http.Request, proxies []trustedProxy, platform hostingPlatform) string {
 	return clientIPDetails(r, proxies, platform).IP
 }
@@ -983,20 +987,17 @@ func clientIPDetails(r *http.Request, proxies []trustedProxy, platform hostingPl
 	}
 	remote := remoteIP(r.RemoteAddr)
 	if isTrustedProxy(remote, proxies) {
-		if ip := rightmostUntrustedXFF(r.Header.Get("X-Forwarded-For"), proxies); ip != "" {
-			return ClientIPDetails{
-				IP:         ip,
-				Provenance: ClientIPProvenanceTrustedProxy,
-				Verified:   true,
-				Header:     "x-forwarded-for",
+		if ip, verified := clientIPFromXFF(r.Header, "X-Forwarded-For", proxies); ip != "" {
+			provenance := ClientIPProvenanceUnverifiedHeader
+			if verified {
+				provenance = ClientIPProvenanceTrustedProxy
 			}
+			return ClientIPDetails{IP: ip, Provenance: provenance, Verified: verified, Header: "x-forwarded-for"}
 		}
+	} else if isPublicIP(remote) {
 		return ClientIPDetails{IP: remote, Provenance: ClientIPProvenanceDirect, Verified: true}
 	}
-	if isPublicIP(remote) {
-		return ClientIPDetails{IP: remote, Provenance: ClientIPProvenanceDirect, Verified: true}
-	}
-	if ip, header := unverifiedHeaderIP(r.Header); ip != "" {
+	if ip, header := unverifiedHeaderIP(r.Header, proxies); ip != "" {
 		return ClientIPDetails{
 			IP:         ip,
 			Provenance: ClientIPProvenanceUnverifiedHeader,
@@ -1023,36 +1024,33 @@ var fallbackClientIPHeaders = [...]string{
 	"x-appengine-user-ip",
 }
 
-func unverifiedHeaderIP(headers http.Header) (string, string) {
-	if ip := rightmostPublicIP(headers.Get("X-Forwarded-For")); ip != "" {
+func unverifiedHeaderIP(headers http.Header, proxies []trustedProxy) (string, string) {
+	if ip := rightmostPublicIP(headerList(headers, "X-Forwarded-For"), proxies); ip != "" {
 		return ip, "x-forwarded-for"
 	}
 	for _, header := range fallbackClientIPHeaders {
-		if ip := firstPublicIP(headers.Get(header)); ip != "" {
+		if ip := firstPublicIP(headers.Get(header), proxies); ip != "" {
 			return ip, header
 		}
 	}
 	return "", ""
 }
 
-func rightmostPublicIP(value string) string {
+func rightmostPublicIP(value string, proxies []trustedProxy) string {
 	for _, part := range slices.Backward(strings.Split(value, ",")) {
-		if ip := firstPublicIP(part); ip != "" {
+		if ip := firstPublicIP(part, proxies); ip != "" {
 			return ip
 		}
 	}
 	return ""
 }
 
-func firstPublicIP(value string) string {
+func firstPublicIP(value string, proxies []trustedProxy) string {
 	for _, field := range strings.FieldsFunc(value, func(r rune) bool {
 		return r == ',' || r == ';' || r == '=' || r == ' ' || r == '\t'
 	}) {
 		candidate := strings.Trim(strings.TrimSpace(field), "\"")
-		if strings.HasPrefix(candidate, "[") && strings.HasSuffix(candidate, "]") {
-			candidate = strings.TrimSuffix(strings.TrimPrefix(candidate, "["), "]")
-		}
-		if ip := remoteIP(candidate); isPublicIP(ip) {
+		if ip := remoteIP(candidate); isPublicIP(ip) && !isTrustedProxy(ip, proxies) {
 			return ip
 		}
 	}
@@ -1081,6 +1079,8 @@ func isTrustedProxy(value string, proxies []trustedProxy) bool {
 	return false
 }
 
+// remoteIP returns the address in addr without a port or brackets, or "" when
+// it isn't a valid IP. IPv4-mapped IPv6 addresses are returned as IPv4.
 func remoteIP(addr string) string {
 	if addr == "" {
 		return ""
@@ -1088,6 +1088,8 @@ func remoteIP(addr string) string {
 	host, _, err := net.SplitHostPort(addr)
 	if err == nil {
 		addr = host
+	} else if strings.HasPrefix(addr, "[") && strings.HasSuffix(addr, "]") {
+		addr = addr[1 : len(addr)-1]
 	}
 	ip := net.ParseIP(addr)
 	if ip == nil {

@@ -171,6 +171,19 @@ func TestPlatformIP(t *testing.T) {
 	}
 }
 
+func TestPlatformIPUnmapsIPv4MappedAddress(t *testing.T) {
+	for platform, header := range map[hostingPlatform]string{
+		platformFlyIo:   "Fly-Client-Ip",
+		platformVercel:  "X-Vercel-Forwarded-For",
+		platformRailway: "X-Real-IP",
+	} {
+		req := requestWithClientIP("10.0.0.1:1234", header, "::ffff:8.9.10.11")
+		if got := clientIP(req, nil, platform); got != "8.9.10.11" {
+			t.Errorf("%s = %q, want 8.9.10.11", header, got)
+		}
+	}
+}
+
 func TestPlatformIPSkipsTrustedProxiesInXFF(t *testing.T) {
 	proxies, err := parseTrustedProxies([]string{"10.0.0.0/8"})
 	if err != nil {

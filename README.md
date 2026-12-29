@@ -1886,9 +1886,17 @@ Arcjet resolves the real client IP from `X-Forwarded-For`:
 aj, err := arcjet.NewClient(arcjet.Config{
 	Key:     arcjetKey,
 	Rules:   []arcjet.Rule{...},
-	Proxies: []string{"10.0.0.0/8", "192.168.0.1"},
+	Proxies: []string{"10.0.1.0/24", "10.0.0.5"},
 })
 ```
+
+List the address each proxy connects from, including the one that connects to
+your app. Use narrow ranges: any host in them can set the client IP. Each proxy
+must append to or overwrite `X-Forwarded-For`, because Arcjet can't detect one
+that passes on a client's value.
+
+If Arcjet finds no public address, it uses the private address or proxy address
+it has, and reports it as verified. Call `client.ClientIPDetails(request)` to check.
 
 ### Outbound proxy
 
