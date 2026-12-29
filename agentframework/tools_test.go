@@ -185,9 +185,9 @@ func TestGuardToolsGuardsMCPClientTools(t *testing.T) {
 	// The client library sees the guard's structured denial and wraps the
 	// whole MCP result in a single text envelope so none of it is lost; the
 	// envelope's Text is that whole result as JSON, denial payload included.
-	contents, ok := over.([]message.Content)
+	contents, ok := over.(message.Contents)
 	if !ok || len(contents) != 1 {
-		t.Fatalf("over = %#v, want one message.Content", over)
+		t.Fatalf("over = %#v, want message.Contents with one entry", over)
 	}
 	text, ok := contents[0].(*message.TextContent)
 	if !ok {

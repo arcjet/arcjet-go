@@ -85,12 +85,11 @@ type guardMiddleware struct {
 //
 // Two sources of tools are out of its reach. A ContextProvider may append
 // agent.WithTool from its Invoking hook, which runs inside the agent's own
-// invoke, after this middleware; only a provider-level middleware would see
-// those, and the bundled provider constructors do not expose that seam.
-// toolautocall.Config.AdditionalTools are merged straight into the callable
-// set without ever becoming an option, so no middleware at any layer sees
-// them. Tools from either source run unguarded unless the application wraps
-// them with GuardTool itself.
+// invoke, after this middleware. toolautocall.Config.AdditionalTools are
+// merged straight into the callable set without ever becoming an option.
+// This middleware installs only an agent hook, so it sees neither. Tools from
+// either source run unguarded unless the application wraps them with
+// GuardTool itself.
 func GuardMiddleware(client *arcjet.GuardClient, cfg MiddlewareConfig) (agent.Middleware, error) {
 	if client == nil {
 		return nil, errNilClient
@@ -103,7 +102,13 @@ func GuardMiddleware(client *arcjet.GuardClient, cfg MiddlewareConfig) (agent.Mi
 	return &guardMiddleware{client: client, cfg: cfg}, nil
 }
 
-func (m *guardMiddleware) Run(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
+// Hooks implements agent.Middleware. Only the agent hook is installed, so the
+// inbound policy runs once per run, not once per provider call.
+func (m *guardMiddleware) Hooks() agent.Hooks {
+	return agent.Hooks{Agent: m.run}
+}
+
+func (m *guardMiddleware) run(next agent.RunFunc, ctx context.Context, messages []*message.Message, opts ...agent.Option) iter.Seq2[*agent.ResponseUpdate, error] {
 	// Everything happens inside the returned sequence, as the framework's own
 	// middleware does. Screening eagerly would spend a Guard decision when a
 	// caller builds a stream and never reads it, and would move where the
