@@ -416,6 +416,9 @@ When calling `ProtectDetails` directly, set `RawPath` only from the original
 request target; leave it empty if only a parsed URL is available. The SDK
 checks custom directory URL syntax; Arcjet Cloud enforces fetch safety.
 
+Arcjet Cloud also verifies Personal Agent Protocol sessions, such as those from
+`META_MUSE`. Forward the original `Poppy-Session` and `Poppy-Version` headers.
+
 ### Verified vs. spoofed bots
 
 Bots claiming to be well-known crawlers (e.g. Googlebot) are verified against

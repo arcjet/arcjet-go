@@ -202,6 +202,67 @@ func TestSignedBotAttemptReachesDecidePastLocalAndCachedBotDenial(t *testing.T) 
 	}
 }
 
+func TestPersonalAgentSessionReachesDecidePastLocalAndCachedBotDenial(t *testing.T) {
+	handler := &testDecideHandler{
+		reportCh: make(chan struct{}, 2),
+		decision: &decidev1.Decision{Id: "req_agent", Conclusion: decidev1.Conclusion_CONCLUSION_ALLOW},
+	}
+	client := newProtectTestClient(t, handler, []Rule{
+		DetectBot(BotOptions{Mode: ModeLive, Deny: []string{"CURL"}}),
+		DetectBot(BotOptions{Mode: ModeLive, Allow: []string{"META_MUSE"}}),
+	})
+	defer client.Close(context.Background())
+
+	anonymous := ProtectDetails{
+		IP:      "203.0.113.10",
+		Method:  http.MethodGet,
+		Path:    "/agent",
+		Headers: map[string]string{"user-agent": "curl/8.7.1"},
+	}
+	decision, err := client.ProtectDetails(context.Background(), anonymous)
+	if err != nil || !decision.IsDenied() || handler.snapshot().decideCalls != 0 {
+		t.Fatalf("anonymous request should be denied locally: %#v, %v", decision, err)
+	}
+
+	// No Signature-Input: the session is the only identity claim.
+	agent := anonymous
+	agent.Headers = map[string]string{
+		"user-agent":    "curl/8.7.1",
+		"Poppy-Session": "a.b.c",
+		"Poppy-Version": "1.0",
+	}
+	decision, err = client.ProtectDetails(context.Background(), agent)
+	if err != nil || !decision.IsAllowed() {
+		t.Fatalf("agent request should use Arcjet Cloud decision: %#v, %v", decision, err)
+	}
+	snap := handler.snapshot()
+	if snap.decideCalls != 1 {
+		t.Fatalf("agent request made %d Decide calls, want 1", snap.decideCalls)
+	}
+	if got := snap.seen.GetDetails().GetHeaders()["Poppy-Session"]; got == "" {
+		t.Error("Decide lost Poppy-Session header")
+	}
+}
+
+func TestPersonalAgentSessionKeepsUnrelatedLocalBotDenial(t *testing.T) {
+	handler := &testDecideHandler{reportCh: make(chan struct{}, 1)}
+	client := newProtectTestClient(t, handler, []Rule{
+		DetectBot(BotOptions{Mode: ModeLive, Deny: []string{"CURL"}}),
+	})
+	defer client.Close(context.Background())
+
+	decision, err := client.ProtectDetails(context.Background(), ProtectDetails{
+		Headers: map[string]string{"user-agent": "curl/8.7.1", "poppy-session": "a.b.c"},
+	})
+	if err != nil || !decision.IsDenied() {
+		t.Fatalf("unrelated policy should deny locally: %#v, %v", decision, err)
+	}
+	handler.waitReport(t)
+	if got := handler.snapshot().decideCalls; got != 0 {
+		t.Fatalf("unrelated agent request made %d Decide calls", got)
+	}
+}
+
 func TestUnrelatedSignedHeaderKeepsLocalBotDenial(t *testing.T) {
 	handler := &testDecideHandler{reportCh: make(chan struct{}, 1)}
 	client := newProtectTestClient(t, handler, []Rule{

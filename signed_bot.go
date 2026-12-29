@@ -8,8 +8,8 @@ import (
 )
 
 // botRulesMayVerifySignature reports whether any bot rule names a bot or
-// category that Arcjet Cloud may identify by a Web Bot Auth signature. A
-// signature can change a bot's identity even when local User-Agent matching
+// category that Arcjet Cloud may identify by a Web Bot Auth or Personal Agent
+// Protocol (Poppy) signature. A signature can change a bot's identity even when local User-Agent matching
 // would have denied it.
 func botRulesMayVerifySignature(rules []*decidev1.Rule) bool {
 	for _, rule := range rules {
@@ -26,7 +26,7 @@ func botRulesMayVerifySignature(rules []*decidev1.Rule) bool {
 }
 
 // mayBeSignedBot reports whether entity is a signed bot directory, a bot
-// that signs requests with Web Bot Auth, or a category that contains one.
+// that signs requests with Web Bot Auth or Poppy, or a category that contains one.
 // The bots and categories come from the generated signedBotEntities.
 func mayBeSignedBot(entity string) bool {
 	if strings.HasPrefix(entity, "SIGNED_BOT:") {
@@ -36,9 +36,12 @@ func mayBeSignedBot(entity string) bool {
 	return ok
 }
 
-func hasSignatureInput(headers map[string]string) bool {
+// hasSignatureAttempt reports whether the request carries a Web Bot Auth
+// signature or a Personal Agent Protocol (Poppy) session for Arcjet Cloud to
+// verify.
+func hasSignatureAttempt(headers map[string]string) bool {
 	for name := range headers {
-		if strings.EqualFold(name, "signature-input") {
+		if strings.EqualFold(name, "signature-input") || strings.EqualFold(name, "poppy-session") {
 			return true
 		}
 	}
