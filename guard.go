@@ -28,7 +28,8 @@ type GuardConfig struct {
 	// matches [NewClient] and is the intended Go policy: process configuration
 	// belongs in the environment. The JavaScript Guard SDK never reads
 	// environment variables; the Python Guard SDK requires an explicit key. A
-	// project key (aj_prj_key_) is supported only for Capture.
+	// project key (aj_prj_key_) works, but Guard then has no Guard policies and
+	// its decisions aren't tied to an actor.
 	Key string
 	// HTTPClient is the client used for Arcjet RPCs. If nil, http.DefaultClient
 	// is used, which honors the standard HTTP_PROXY, HTTPS_PROXY, and NO_PROXY
@@ -254,10 +255,10 @@ func (c *GuardClient) Guard(ctx context.Context, req GuardRequest) (GuardDecisio
 	if err := validateGuardLabel(req.Label); err != nil {
 		return GuardDecision{}, fmt.Errorf("%w: %w", ErrGuardMisconfigured, err)
 	}
-	// Capture supports project keys, so the warning waits for a Guard call.
+	// Project keys suit Capture, so the warning waits for a Guard call.
 	if isProjectKey(c.key) {
 		c.projectKeyWarning.Do(func() {
-			slog.Default().WarnContext(ctx, "Arcjet key is a project key (aj_prj_key_), which Guard does not support; use an actor key (ajkey_) instead")
+			slog.Default().WarnContext(ctx, "Arcjet key is a project key (aj_prj_key_), so Guard policies don't apply and decisions aren't tied to an actor; use an actor key (ajkey_) for Guard", "docs", "https://docs.arcjet.com/keys")
 		})
 	}
 	// Actor and CorrelationID are protobuf strings; one that is not valid
