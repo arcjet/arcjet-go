@@ -42,8 +42,9 @@ const (
 
 // Config configures a request protection Client.
 type Config struct {
-	// Key is the Arcjet actor key (ajkey_), not a project key (aj_prj_key_). If
-	// empty, ARCJET_KEY is used.
+	// Key is the Arcjet actor key (ajkey_). If empty, ARCJET_KEY is used. A
+	// project key (aj_prj_key_) works, but has no remote rules and its activity
+	// isn't tied to an actor.
 	Key string
 	// Rules are the request protection rules evaluated for each request.
 	Rules []Rule
@@ -172,7 +173,7 @@ func NewClient(cfg Config) (*Client, error) {
 		logger.Warn("Arcjet proxy configuration trusts an entire IP address family; use the narrowest proxy CIDRs possible", "trust_all", true)
 	}
 	if isProjectKey(key) {
-		logger.Warn("Arcjet key is a project key (aj_prj_key_), which Protect does not support; use an actor key (ajkey_) instead")
+		logger.Warn("Arcjet key is a project key (aj_prj_key_), so remote rules don't apply and requests aren't tied to an actor; use an actor key (ajkey_) for Protect", "docs", "https://docs.arcjet.com/keys")
 	}
 	platform := detectPlatform(os.Getenv)
 	if cfg.Platform != "" {
@@ -213,8 +214,7 @@ func NewClient(cfg Config) (*Client, error) {
 	}, nil
 }
 
-// isProjectKey reports whether key is a project key. Those are supported for
-// capture and telemetry, but not for Protect and Guard.
+// isProjectKey reports whether key is a project key, not an actor key.
 func isProjectKey(key string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(key)), "aj_prj_key_")
 }
