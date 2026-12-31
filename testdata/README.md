@@ -28,3 +28,14 @@ Nothing enforces that this copy is current. The monorepo is private and this
 repository is public, so no CI job here can read the source. A change to the
 grammar updates every copy in the same change and bumps `revision` in the
 source file.
+
+## `client-ip-cases.json`
+
+The client IP results every Arcjet SDK must agree on. It is a copy of
+`proto/decide/v1alpha1/client-ip-cases.json` in the `arcjet` monorepo.
+`TestSharedClientIPCases` runs every case. A `go` entry replaces `want` where Go
+differs by design.
+
+Change the source file, bump `revision`, then run `just sync-client-ip-cases` in
+the monorepo. As with the guard label cases, nothing enforces that this copy is
+current.

@@ -121,17 +121,19 @@ func platformIPDetails(r *http.Request, platform hostingPlatform, proxies []trus
 		if found := details(r.Header.Get("X-Fah-Client-Ip"), "x-fah-client-ip"); found.IP != "" {
 			return found
 		}
-		return details(rightmostUntrustedXFF(r.Header.Get("X-Forwarded-For"), proxies), "x-forwarded-for")
+		ip, _ := clientIPFromXFF(r.Header, "X-Forwarded-For", proxies)
+		return details(ip, "x-forwarded-for")
 	case platformFlyIo:
 		return details(r.Header.Get("Fly-Client-Ip"), "fly-client-ip")
 	case platformVercel:
 		if found := details(r.Header.Get("X-Real-IP"), "x-real-ip"); found.IP != "" {
 			return found
 		}
-		if ip := rightmostUntrustedXFF(r.Header.Get("X-Vercel-Forwarded-For"), proxies); ip != "" {
+		if ip, _ := clientIPFromXFF(r.Header, "X-Vercel-Forwarded-For", proxies); ip != "" {
 			return details(ip, "x-vercel-forwarded-for")
 		}
-		return details(rightmostUntrustedXFF(r.Header.Get("X-Forwarded-For"), proxies), "x-forwarded-for")
+		ip, _ := clientIPFromXFF(r.Header, "X-Forwarded-For", proxies)
+		return details(ip, "x-forwarded-for")
 	case platformRender:
 		return details(r.Header.Get("True-Client-Ip"), "true-client-ip")
 	case platformCloudflare:
@@ -151,23 +153,30 @@ func platformIPDetails(r *http.Request, platform hostingPlatform, proxies []trus
 	return ClientIPDetails{Provenance: ClientIPProvenanceNone}
 }
 
-func rightmostUntrustedXFF(value string, proxies []trustedProxy) string {
-	if value == "" {
-		return ""
+// headerList joins every line of a comma-separated header, in order.
+func headerList(headers http.Header, name string) string {
+	return strings.Join(headers.Values(name), ",")
+}
+
+// clientIPFromXFF walks an X-Forwarded-For style header right-to-left, skipping
+// trusted proxies, and returns the first other address, which can be private.
+//
+// verified is false when an unreadable entry was skipped on the way.
+func clientIPFromXFF(headers http.Header, name string, proxies []trustedProxy) (ip string, verified bool) {
+	verified = true
+	for _, part := range slices.Backward(strings.Split(headerList(headers, name), ",")) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		candidate := remoteIP(part)
+		if candidate == "" {
+			verified = false
+			continue
+		}
+		if !isTrustedProxy(candidate, proxies) {
+			return candidate, verified
+		}
 	}
-	for _, part := range slices.Backward(strings.Split(value, ",")) {
-		ip := strings.TrimSpace(part)
-		if ip == "" {
-			continue
-		}
-		parsed := net.ParseIP(ip)
-		if parsed == nil {
-			continue
-		}
-		if isTrustedProxy(ip, proxies) {
-			continue
-		}
-		return parsed.String()
-	}
-	return ""
+	return "", false
 }

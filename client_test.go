@@ -3,11 +3,13 @@ package arcjet
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -1153,6 +1155,96 @@ func TestRemoteIPHandlesShapes(t *testing.T) {
 		if got := remoteIP(in); got != want {
 			t.Errorf("remoteIP(%q) = %q want %q", in, got, want)
 		}
+	}
+}
+
+// The cases every Arcjet SDK must agree on. See testdata/README.md.
+func TestSharedClientIPCases(t *testing.T) {
+	type result struct {
+		IP         string             `json:"ip"`
+		Provenance ClientIPProvenance `json:"provenance"`
+		Header     string             `json:"header"`
+	}
+	var doc struct {
+		Cases []struct {
+			Name    string         `json:"name"`
+			Peer    string         `json:"peer"`
+			Headers map[string]any `json:"headers"`
+			Proxies []string       `json:"proxies"`
+			Want    result         `json:"want"`
+			Go      *result        `json:"go"`
+		} `json:"cases"`
+	}
+	data, err := os.ReadFile("testdata/client-ip-cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Cases) == 0 {
+		t.Fatal("no cases loaded")
+	}
+	for _, tt := range doc.Cases {
+		t.Run(tt.Name, func(t *testing.T) {
+			proxies, err := parseTrustedProxies(tt.Proxies)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+			req.RemoteAddr = ""
+			if tt.Peer != "" {
+				req.RemoteAddr = net.JoinHostPort(tt.Peer, "1234")
+			}
+			for name, value := range tt.Headers {
+				switch value := value.(type) {
+				case string:
+					req.Header.Add(name, value)
+				case []any:
+					for _, line := range value {
+						req.Header.Add(name, line.(string))
+					}
+				default:
+					t.Fatalf("unsupported value for header %q: %v", name, value)
+				}
+			}
+			want := tt.Want
+			if tt.Go != nil {
+				want = *tt.Go
+			}
+			got := clientIPDetails(req, proxies, platformNone)
+			verified := want.Provenance == ClientIPProvenanceDirect || want.Provenance == ClientIPProvenanceTrustedProxy
+			if got != (ClientIPDetails{IP: want.IP, Provenance: want.Provenance, Verified: verified, Header: want.Header}) {
+				t.Errorf("got %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestClientIPJoinsRepeatedXFFLines(t *testing.T) {
+	proxies, err := parseTrustedProxies([]string{"10.0.0.0/8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := requestWithClientIP("10.0.0.1:1234", "X-Forwarded-For", "1.1.1.1")
+	req.Header.Add("X-Forwarded-For", "8.8.8.8")
+	req.Header.Add("X-Forwarded-For", "10.0.0.2")
+	got := clientIPDetails(req, proxies, platformNone)
+	if got.IP != "8.8.8.8" || !got.Verified {
+		t.Errorf("got %+v, want verified 8.8.8.8", got)
+	}
+	if got := clientIPDetails(req, nil, platformNone); got.IP != "8.8.8.8" || got.Verified {
+		t.Errorf("without proxies got %+v, want unverified 8.8.8.8", got)
+	}
+}
+
+func TestTrustAllProxyIncludesMappedRange(t *testing.T) {
+	proxies, err := parseTrustedProxies([]string{"::ffff:0:0/96"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasTrustAllProxy(proxies) {
+		t.Error("::ffff:0:0/96 is every IPv4 address and should be reported as trust-all")
 	}
 }
 
