@@ -373,9 +373,9 @@ Exported constants cover all built-in categories: `arcjet.BotCategoryAcademic`,
 `BotCategoryFeedFetcher`, `BotCategoryGoogle`, `BotCategoryMeta`,
 `BotCategoryMicrosoft`, `BotCategoryMonitor`, `BotCategoryOptimizer`,
 `BotCategoryPreview`, `BotCategoryProgrammatic`, `BotCategorySearchEngine`,
-`BotCategorySlack`, `BotCategorySocial`, `BotCategoryTool`,
-`BotCategoryUnknown`, `BotCategoryVercel`, `BotCategoryWebhook`,
-`BotCategoryYahoo`. Plain strings still work (e.g.
+`BotCategorySecurityScanner`, `BotCategorySlack`,
+`BotCategorySocial`, `BotCategoryTool`, `BotCategoryUnknown`,
+`BotCategoryVercel`, `BotCategoryWebhook`, `BotCategoryYahoo`. Plain strings still work (e.g.
 `"CATEGORY:AI"` or `"OPENAI_CRAWLER_SEARCH"` for [specific bots by
 name](https://arcjet.com/bot-list)) — the constants exist for autocomplete and
 to catch typos at compile time.

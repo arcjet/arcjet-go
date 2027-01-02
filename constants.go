@@ -27,13 +27,16 @@ const (
 	BotCategoryPreview      = "CATEGORY:PREVIEW"
 	BotCategoryProgrammatic = "CATEGORY:PROGRAMMATIC"
 	BotCategorySearchEngine = "CATEGORY:SEARCH_ENGINE"
-	BotCategorySlack        = "CATEGORY:SLACK"
-	BotCategorySocial       = "CATEGORY:SOCIAL"
-	BotCategoryTool         = "CATEGORY:TOOL"
-	BotCategoryUnknown      = "CATEGORY:UNKNOWN"
-	BotCategoryVercel       = "CATEGORY:VERCEL"
-	BotCategoryWebhook      = "CATEGORY:WEBHOOK"
-	BotCategoryYahoo        = "CATEGORY:YAHOO"
+	// BotCategorySecurityScanner is security testing tools, such as sqlmap, ffuf
+	// and Nmap.
+	BotCategorySecurityScanner = "CATEGORY:SECURITY_SCANNER"
+	BotCategorySlack           = "CATEGORY:SLACK"
+	BotCategorySocial          = "CATEGORY:SOCIAL"
+	BotCategoryTool            = "CATEGORY:TOOL"
+	BotCategoryUnknown         = "CATEGORY:UNKNOWN"
+	BotCategoryVercel          = "CATEGORY:VERCEL"
+	BotCategoryWebhook         = "CATEGORY:WEBHOOK"
+	BotCategoryYahoo           = "CATEGORY:YAHOO"
 )
 
 // Email type identifiers for use with EmailOptions.Allow and EmailOptions.Deny.
